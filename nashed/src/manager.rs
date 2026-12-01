@@ -122,31 +122,41 @@ fn default_bindir(prefix: Option<&str>, home: &str) -> String {
     }
 }
 
-/// Locate an existing installed `nash` binary (checking `PATH`, configured login
-/// shell, and standard install locations).
+/// Locate an existing installed `nash` binary, preferring a user-writable
+/// installation (e.g. `~/.local/bin/nash`) over a root-owned duplicate such as
+/// `/usr/local/bin/nash` when both exist.
 fn find_installed_nash(prefix: Option<&str>, home: &str, user: &str) -> Option<String> {
     if let Some(p) = prefix {
         let cand = format!("{}/bin/nash", p.trim_end_matches('/'));
         return sys::is_executable(&cand).then_some(cand);
     }
+    let mut cands: Vec<String> = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && !cands.iter().any(|e| same_file(e, &p)) {
+            cands.push(p);
+        }
+    };
     if let Some(found) = sys::find_in_path("nash") {
-        return Some(found);
+        push_unique(found);
     }
+    push_unique(format!("{}/.local/bin/nash", home.trim_end_matches('/')));
     let login = sys::get_login_shell_for(user);
-    if is_nash_shell_path(&login) && sys::is_executable(&login) {
-        return Some(login);
+    if is_nash_shell_path(&login) {
+        push_unique(login);
     }
-    let mut cands = vec![
-        format!("{}/.local/bin/nash", home.trim_end_matches('/')),
-        "/usr/local/bin/nash".to_string(),
-    ];
+    push_unique("/usr/local/bin/nash".to_string());
     if let Ok(p) = std::env::var("PREFIX") {
         if !p.is_empty() {
-            cands.push(format!("{}/bin/nash", p.trim_end_matches('/')));
+            push_unique(format!("{}/bin/nash", p.trim_end_matches('/')));
         }
     }
-    cands.push("/data/data/com.termux/files/usr/bin/nash".to_string());
-    cands.into_iter().find(|c| sys::is_executable(c))
+    push_unique("/data/data/com.termux/files/usr/bin/nash".to_string());
+
+    let existing: Vec<String> = cands.into_iter().filter(|c| sys::is_executable(c)).collect();
+    if let Some(writable) = existing.iter().find(|c| parent_writable(c)) {
+        return Some(writable.clone());
+    }
+    existing.into_iter().next()
 }
 
 /// Choose `(bindir, dest)` for `nashed install`. If no `--prefix` is given and
@@ -267,6 +277,7 @@ fn register_login_shell(dest: &str, user: &str) -> bool {
         return false;
     }
 
+    let mut used_sudo = false;
     let shells = std::fs::read_to_string("/etc/shells").unwrap_or_default();
     if !shells.lines().any(|l| l.trim() == dest) {
         let line = format!(
@@ -288,11 +299,14 @@ fn register_login_shell(dest: &str, user: &str) -> bool {
                 eprintln!("nashed: could not update /etc/shells");
                 return false;
             }
+            used_sudo = true;
         } else {
             let quoted = sys::shell_quote(dest);
             eprintln!(
-                "nashed: /etc/shells is not writable. Run as root:\n    printf '%s\\n' {} >> /etc/shells\nthen:\n    chsh -s {}",
-                quoted, quoted
+                "nashed: /etc/shells is not writable. Run as root:\n    printf '%s\\n' {} >> /etc/shells\nthen:\n    sudo chsh -s {} {}",
+                quoted,
+                quoted,
+                sys::shell_quote(user)
             );
             return false;
         }
@@ -306,36 +320,65 @@ fn register_login_shell(dest: &str, user: &str) -> bool {
 
     if !sys::isatty(0) && !root {
         println!(
-            "to make nash your login shell, run:\n    chsh -s {}",
-            sys::shell_quote(dest)
+            "to make nash your login shell, run:\n    sudo chsh -s {} {}",
+            sys::shell_quote(dest),
+            sys::shell_quote(user)
         );
         return false;
     }
 
-    let ok = if sys::find_in_path("chsh").is_some() {
-        if root {
-            run_cmd("chsh", &["-s", dest, user])
-        } else {
-            println!("changing your login shell to {} (chsh may ask for your password)", dest);
-            run_cmd("chsh", &["-s", dest])
+    let has_chsh = sys::find_in_path("chsh").is_some();
+    let has_usermod = sys::find_in_path("usermod").is_some();
+    let has_sudo = sys::find_in_path("sudo").is_some();
+
+    let mut ok = false;
+    if root {
+        if has_chsh {
+            ok = run_cmd("chsh", &["-s", dest, user]);
         }
-    } else if root && sys::find_in_path("usermod").is_some() {
-        run_cmd("usermod", &["-s", dest, user])
-    } else if sys::isatty(0) && sys::find_in_path("sudo").is_some() && sys::find_in_path("usermod").is_some() {
-        println!("changing your login shell to {} (needs sudo)", dest);
-        run_cmd("sudo", &["usermod", "-s", dest, user])
+        if !ok && has_usermod {
+            ok = run_cmd("usermod", &["-s", dest, user]);
+        }
+    } else if used_sudo && has_sudo {
+        // sudo was already authenticated for /etc/shells; use it directly so we
+        // do not prompt twice and avoid non-root chsh /etc/shells restrictions.
+        println!("changing your login shell to {}", dest);
+        if has_chsh {
+            ok = run_cmd("sudo", &["chsh", "-s", dest, user]);
+        }
+        if !ok && has_usermod {
+            ok = run_cmd("sudo", &["usermod", "-s", dest, user]);
+        }
+        if !ok && has_chsh {
+            ok = run_cmd("chsh", &["-s", dest]);
+        }
     } else {
-        false
-    };
-    if !ok {
+        if has_chsh {
+            println!("changing your login shell to {} (chsh may ask for your password)", dest);
+            ok = run_cmd("chsh", &["-s", dest]);
+        }
+        if !ok && has_sudo && has_chsh {
+            println!("retrying login shell change with sudo");
+            ok = run_cmd("sudo", &["chsh", "-s", dest, user]);
+        }
+        if !ok && has_sudo && has_usermod {
+            println!("changing your login shell to {} (needs sudo)", dest);
+            ok = run_cmd("sudo", &["usermod", "-s", dest, user]);
+        }
+    }
+
+    let after = sys::get_login_shell_for(user);
+    if !ok || (!after.is_empty() && !same_file(&after, dest)) {
         eprintln!(
-            "nashed: could not change the login shell. Do it by hand:\n    chsh -s {}",
-            sys::shell_quote(dest)
+            "nashed: could not change the login shell. Do it by hand:\n    sudo chsh -s {} {}",
+            sys::shell_quote(dest),
+            sys::shell_quote(user)
         );
         return false;
     }
+
     println!(
-        "nash is now the login shell for {} ({}, was {})\nopen a new terminal or log in again to use it\nto go back: chsh -s {}",
+        "nash is now the login shell for {} ({}, was {})\nopen a new terminal or log out and back in to use it\nto go back: chsh -s {}",
         user,
         dest,
         if current.is_empty() { "unknown" } else { &current },

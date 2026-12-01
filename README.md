@@ -77,6 +77,9 @@ nashed update --check     # check whether an update is available (exit 1 if so)
 nashed update self        # update nashed itself
 nashed list               # list releases available for this platform
 nashed uninstall          # remove nash, managed rc blocks, and /etc/shells entry
+nashed plugin install f.nap # install a .nap plugin archive
+nashed plugin list        # list installed .nap plugins
+nashed plugin pack dir    # package a plugin directory into a .nap archive
 ```
 
 Releases are built by `.github/workflows/release.yml`: every push to `main` is a
@@ -137,6 +140,7 @@ command substitution, arithmetic, field splitting, globbing, `trap`, `getopts`,
 | Batteries-included editor | syntax highlighting, autosuggestions, git-aware prompt |
 | Picks up where you left off | a new session starts in the directory the previous one was in |
 | File-type colours out of the box | `ls`, `la`, `ll`, `grep`, `diff` and the completion menu |
+| `.nap` plugin system | managed with `nashed plugin`, auto-loaded by `nash` |
 
 **Named parameters.** Arguments are bound to local variables and checked:
 
@@ -193,6 +197,27 @@ right-hand side. The prompt is compiled once and recompiled only when the
 string changes; git lookups are cached per directory, so it stays cheap even in
 deep trees. `unset PS1` restores the default; `PS1=''` gives an empty prompt.
 
+**Plugins (`.nap`).** A nash plugin is a standard ZIP archive renamed to `.nap`
+containing a `plugin.toml` manifest and an `init.nash` entrypoint (plus any
+helper scripts or assets, accessible via `$NASH_PLUGIN_DIR`). Plugins are
+managed with `nashed plugin` and stored in `~/.local/share/nash/plugins/`
+(`$NASH_PLUGINS_DIR` overrides). Interactive `nash` sessions auto-load enabled
+`.nap` archives at startup (pass `--no-plugins` or set `NASH_NO_PLUGINS=1` to
+skip).
+
+```sh
+nashed plugin install examples/plugins/bookmarks.nap   # install a .nap plugin
+nashed plugin list                                     # show installed plugins
+nashed plugin info bookmarks                           # inspect metadata and files
+nashed plugin disable bookmarks                        # disable auto-loading
+nashed plugin enable bookmarks                         # re-enable auto-loading
+nashed plugin remove bookmarks                         # uninstall and clear cache
+nashed plugin new myplug && nashed plugin pack myplug  # scaffold and pack a .nap
+```
+
+See `examples/plugins/bookmarks/` for a complete example plugin with helper
+modules, aliases, tab completion, and a `chpwd_functions` hook.
+
 ## Line editor keys
 
 | Key | Action |
@@ -227,6 +252,7 @@ on to child processes.
 | `~/.local/share/nash/history` | history (`$NASH_HISTFILE` overrides) |
 | `~/.local/share/nash/z` | directory database for `z` |
 | `~/.local/share/nash/last_dir` | directory of the previous session |
+| `~/.local/share/nash/plugins` | installed `.nap` plugin archives (`$NASH_PLUGINS_DIR` overrides) |
 
 ## Differences from bash worth knowing
 
@@ -245,6 +271,7 @@ on to child processes.
 | `expand.rs`, `glob.rs`, `arith.rs` | word expansion, patterns, arithmetic |
 | `exec.rs` | pipelines, redirections, job control, functions |
 | `builtins.rs`, `cond.rs` | builtin commands, `test` and `[[ ]]` |
+| `plugin.rs`, `zip.rs` | runtime `.nap` plugin loader and zero-dependency ZIP/Deflate reader |
 | `editor.rs`, `highlight.rs`, `prompt.rs`, `history.rs` | the interactive experience |
 
 Made by fourtexec

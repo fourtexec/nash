@@ -200,3 +200,129 @@ fn optimization_correctness() {
     assert_eq!(stdout(&o), "enoexec_ok\n");
 }
 
+#[test]
+fn native_jit_vs_interpreter_parity() {
+    let bin = env!("CARGO_BIN_EXE_nash");
+    let run_mode = |src: &str, no_jit: bool| {
+        let mut cmd = Command::new(bin);
+        if no_jit {
+            cmd.env("NASH_NO_JIT", "1");
+        } else {
+            cmd.env_remove("NASH_NO_JIT");
+        }
+        cmd.args(["--norc", "-c", src]).output().unwrap()
+    };
+
+    let cases = [
+        // 1. Nested C-for loops with break 2 / continue 2 and all integer operators
+        r#"
+s=0; p=1; b=0; hits=0
+for ((i=1; i<=40; i++)); do
+    for ((j=1; j<=10; j++)); do
+        if ((j == 4)); then continue; fi
+        if ((i == 35 && j == 7)); then break 2; fi
+        ((s += i * j))
+        ((b ^= (i << 2) + (j >> 1) - (~i & 7)))
+        if (( (i + j) % 5 == 0 )); then ((hits++)); elif ((i == 10 && j == 2)); then ((p = 2 ** 12)); else :; fi
+    done
+done
+echo "$s:$p:$b:$hits:$i:$j"
+"#,
+        // 2. while and until loops with && / || and ternary
+        r#"
+i=0; acc=0
+while ((i < 25)); do
+    ((i++))
+    ((i % 2 == 0)) && ((acc += i * 3)) || ((acc -= i))
+done
+k=10
+until ((k <= 0)); do
+    ((acc += (k > 5 ? k : -k)))
+    ((k--))
+done
+echo "$i:$k:$acc"
+"#,
+        // 3. Non-pure compound assignment inside loop: x += (x = 5) -> old + 5
+        r#"
+x=1
+for ((i=0; i<4; i++)); do
+    ((x += (x = 5)))
+done
+echo "$x"
+"#,
+        // 4. Untaken branch / 0-iteration loop must NOT define unset variables
+        r#"
+for ((i=0; i<0; i++)); do
+    ((never_set = 42))
+done
+for ((i=1; i<=3; i++)); do
+    if ((i == 99)); then ((still_unset = 7)); fi
+done
+echo "${never_set-UNSET}:${still_unset-UNSET}"
+"#,
+        // 5. i64::MIN / -1 and i64::MIN % -1 wrap cleanly without SIGFPE
+        r#"
+m=-9223372036854775808
+for ((i=0; i<1; i++)); do
+    ((q = m / -1))
+    ((r = m % -1))
+done
+echo "$q:$r"
+"#,
+        // 6. Division by zero, negative shift, negative exponent fail cleanly
+        r#"
+for ((i=0; i<1; i++)); do ((x = 5 / 0)); done 2>/dev/null; echo "div0=$?"
+for ((i=0; i<1; i++)); do ((x = 1 << -1)); done 2>/dev/null; echo "negshl=$?"
+for ((i=0; i<1; i++)); do ((x = 2 ** -3)); done 2>/dev/null; echo "negexp=$?"
+"#,
+        // 7. set -u (nounset), readonly, and exported variable visibility
+        r#"
+set -u
+s=0
+for ((i=1; i<=10; i++)); do ((s += i)); done
+echo "nounset_ok=$s"
+(for ((i=0; i<1; i++)); do ((x = undef_var + 1)); done) 2>/dev/null
+echo "nounset_err=$?"
+readonly ro=7
+(for ((i=0; i<1; i++)); do ((ro++)); done) 2>/dev/null
+echo "ro_err=$?"
+export EX=10
+for ((i=1; i<=5; i++)); do ((EX += i)); done
+/usr/bin/env | grep '^EX='
+"#,
+        // 8. Reused JIT-compiled loop across repeated function calls (JitSlot cache)
+        r#"
+sum_to() {
+    local n=$1 total=0 i
+    for ((i=1; i<=n; i++)); do
+        ((total += i))
+    done
+    echo "$total"
+}
+sum_to 10
+sum_to 100
+sum_to 1000
+"#,
+    ];
+
+    for (idx, script) in cases.iter().enumerate() {
+        let jit = run_mode(script, false);
+        let interp = run_mode(script, true);
+        assert_eq!(
+            jit.status.code(),
+            interp.status.code(),
+            "exit code mismatch on case {}: jit={:?} interp={:?}",
+            idx,
+            jit.status.code(),
+            interp.status.code()
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&jit.stdout),
+            String::from_utf8_lossy(&interp.stdout),
+            "stdout mismatch on case {}",
+            idx
+        );
+    }
+}
+
+

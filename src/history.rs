@@ -94,21 +94,29 @@ impl History {
         }
     }
 
+    #[allow(dead_code)]
     pub fn add(&mut self, e: Entry) {
         use std::os::unix::fs::OpenOptionsExt;
+        if let Some((p, line)) = self.add_deferred(e) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&p) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    /// Add an entry to in-memory history and return `(path, formatted_line)`
+    /// if it should be appended to disk (allowing asynchronous persistence).
+    pub fn add_deferred(&mut self, e: Entry) -> Option<(String, String)> {
         if let Some(last) = self.entries.last() {
             if last.cmd == e.cmd && last.cwd == e.cwd {
                 let n = self.entries.len() - 1;
                 self.entries[n] = e;
-                return;
+                return None;
             }
         }
-        if let Some(p) = &self.path {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p) {
-                let _ = f.write_all(format_entry(&e).as_bytes());
-            }
-        }
+        let disk = self.path.as_ref().map(|p| (p.clone(), format_entry(&e)));
         self.entries.push(e);
+        disk
     }
 
     pub fn clear(&mut self) {

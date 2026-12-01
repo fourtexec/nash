@@ -56,6 +56,20 @@ nashed list
 nashed uninstall
 ```
 
+Manage `.nap` plugins for `nash` (ZIP archives renamed to `.nap`):
+
+```sh
+nashed plugin install ./bookmarks.nap
+nashed plugin list
+nashed plugin info bookmarks
+nashed plugin disable bookmarks
+nashed plugin enable bookmarks
+nashed plugin remove bookmarks
+nashed plugin new myplug
+nashed plugin pack ./myplug myplug.nap
+nashed plugin dir
+```
+
 ### Options
 
 - `--prefix DIR` — install or update `nash` inside `DIR/bin`

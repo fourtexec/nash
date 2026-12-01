@@ -1,0 +1,93 @@
+# Storage helpers for the bookmarks example plugin.
+
+_bm_db_file() {
+    local file="${NASH_BOOKMARKS_FILE:-}"
+    if [ -z "$file" ]; then
+        local base="${NASH_DATA_DIR:-}"
+        if [ -z "$base" ]; then
+            local xdg="${XDG_DATA_HOME:-$HOME/.local/share}"
+            base="$xdg/nash"
+        fi
+        file="$base/bookmarks"
+    fi
+    local dir
+    dir=$(path dirname "$file")
+    mkdir -p "$dir"
+    echo "$file"
+}
+
+_bm_lookup() {
+    local needle="$1"
+    local file
+    file=$(_bm_db_file)
+    [ -f "$file" ] || return 1
+    local k v
+    while IFS='	' read -r k v; do
+        if [ "$k" = "$needle" ]; then
+            echo "$v"
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+_bm_save() {
+    local name="$1"
+    local target="$2"
+    local file tmp k v
+    file=$(_bm_db_file)
+    tmp="${file}.tmp.$$"
+    : > "$tmp"
+    if [ -f "$file" ]; then
+        while IFS='	' read -r k v; do
+            [ -z "$k" ] && continue
+            if [ "$k" != "$name" ]; then
+                printf '%s\t%s\n' "$k" "$v" >> "$tmp"
+            fi
+        done < "$file"
+    fi
+    printf '%s\t%s\n' "$name" "$target" >> "$tmp"
+    mv "$tmp" "$file"
+}
+
+_bm_delete() {
+    local needle="$1"
+    local file tmp k v found=0
+    file=$(_bm_db_file)
+    [ -f "$file" ] || return 1
+    tmp="${file}.tmp.$$"
+    : > "$tmp"
+    while IFS='	' read -r k v; do
+        [ -z "$k" ] && continue
+        if [ "$k" = "$needle" ]; then
+            found=1
+        else
+            printf '%s\t%s\n' "$k" "$v" >> "$tmp"
+        fi
+    done < "$file"
+    mv "$tmp" "$file"
+    [ "$found" -eq 1 ]
+}
+
+_bm_names() {
+    local file k v
+    file=$(_bm_db_file)
+    [ -f "$file" ] || return 0
+    while IFS='	' read -r k v; do
+        [ -n "$k" ] && echo "$k"
+    done < "$file"
+}
+
+_bm_find_by_dir() {
+    local target="$1"
+    local file k v
+    file=$(_bm_db_file)
+    [ -f "$file" ] || return 1
+    while IFS='	' read -r k v; do
+        if [ "$v" = "$target" ]; then
+            echo "$k"
+            return 0
+        fi
+    done < "$file"
+    return 1
+}

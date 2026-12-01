@@ -284,7 +284,12 @@ impl Shell {
                     None => Ok(0),
                 }
             }
-            Cmd::While { cond, body, until } => {
+            Cmd::While { cond, body, until, jit } => {
+                if let Some(compiled) = jit.get_or_compile(|| crate::jit::CompiledLoop::compile_while(cond, body, *until)) {
+                    if let Some(res) = crate::jit::try_run_compiled(self, compiled) {
+                        return res;
+                    }
+                }
                 let mut status = 0;
                 loop {
                     self.check_signals()?;
@@ -327,7 +332,12 @@ impl Shell {
                 }
                 Ok(status)
             }
-            Cmd::CFor { init, cond, step, body } => {
+            Cmd::CFor { init, cond, step, body, jit } => {
+                if let Some(compiled) = jit.get_or_compile(|| crate::jit::CompiledLoop::compile_cfor(init, cond, step, body)) {
+                    if let Some(res) = crate::jit::try_run_compiled(self, compiled) {
+                        return res;
+                    }
+                }
                 if !init.is_empty() {
                     self.eval_arith(init)?;
                 }
@@ -419,6 +429,7 @@ impl Shell {
     // ---------- processes ----------
 
     pub fn fork(&mut self) -> Result<i32, Flow> {
+        self.async_rt.quiesce();
         let pid = sys::fork();
         if pid < 0 {
             return self.fail(format!("fork: {}", sys::last_error()));

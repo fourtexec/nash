@@ -1397,11 +1397,7 @@ impl Shell {
                         let _ = std::process::Command::new("zoxide").args(["add", "--"]).arg(&newpwd).status();
                     }
                 }
-                if let Some(f) = self.funcs.get("chpwd").cloned() {
-                    let st = self.last_status;
-                    self.call_function(&f, &[])?;
-                    self.last_status = st;
-                }
+                self.run_hooks("chpwd", &[]);
                 return Ok(0);
             }
         }

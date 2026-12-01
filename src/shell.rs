@@ -282,6 +282,7 @@ pub struct Shell {
     pub history: History,
     pub completions: HashMap<String, Vec<String>>,
     pub completion_funcs: HashMap<String, String>,
+    pub loaded_plugins: Vec<String>,
     pub last_duration_ms: u64,
     pub cur_text: String,
     pub path_cmds: Option<(String, Vec<String>)>,
@@ -316,6 +317,10 @@ pub struct Shell {
     env_cache_strings: Vec<CString>,
     env_cache_ptrs: Vec<*const libc::c_char>,
     pub env_dirty: bool,
+    /// Evented asynchronous worker runtime (PATH pre-warm, async Git prompt, async history).
+    pub async_rt: crate::async_rt::AsyncRuntime,
+    /// Set when `NASH_NO_JIT=1` is present in the environment.
+    pub jit_disabled: bool,
 }
 
 impl Shell {
@@ -364,6 +369,7 @@ impl Shell {
             history: History::new(),
             completions: HashMap::new(),
             completion_funcs: HashMap::new(),
+            loaded_plugins: Vec::new(),
             last_duration_ms: 0,
             cur_text: String::new(),
             path_cmds: None,
@@ -385,6 +391,8 @@ impl Shell {
             env_cache_strings: Vec::new(),
             env_cache_ptrs: Vec::new(),
             env_dirty: true,
+            async_rt: crate::async_rt::AsyncRuntime::new(),
+            jit_disabled: std::env::var_os("NASH_NO_JIT").map(|v| v == "1").unwrap_or(false),
         };
         let host = sys::hostname();
         sh.hostname = host.clone();
@@ -826,21 +834,32 @@ impl Shell {
         None
     }
 
-    /// Names of all executables on PATH (cached per PATH value).
+    /// Harvest completed asynchronous background results (PATH cache and Git
+    /// prompt state). Returns `true` if the visible Git prompt state changed.
+    pub fn harvest_async(&mut self) -> bool {
+        if let Some((path, cmds)) = self.async_rt.take_path_result() {
+            if self.get("PATH").as_deref() == Some(path.as_str()) {
+                self.path_cmds = Some((path, cmds));
+            }
+        }
+        if let Some(git_res) = self.async_rt.take_git_result() {
+            return crate::prompt::apply_git_snapshot(self, git_res);
+        }
+        false
+    }
+
+    /// Names of all executables on PATH (cached per PATH value, scanned in
+    /// parallel across CPU cores or harvested from background async pre-warming).
     pub fn path_commands(&mut self) -> &Vec<String> {
         let path = self.get("PATH").unwrap_or_default();
+        if let Some((p, cmds)) = self.async_rt.take_path_result() {
+            if p == path {
+                self.path_cmds = Some((p, cmds));
+            }
+        }
         let fresh = matches!(&self.path_cmds, Some((p, _)) if *p == path);
         if !fresh {
-            let mut v = Vec::new();
-            for dir in path.split(':') {
-                if let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
-                    for e in rd.flatten() {
-                        v.push(e.file_name().to_string_lossy().into_owned());
-                    }
-                }
-            }
-            v.sort();
-            v.dedup();
+            let v = scan_path_commands(&path);
             self.path_cmds = Some((path, v));
         }
         &self.path_cmds.as_ref().unwrap().1
@@ -860,4 +879,60 @@ impl Shell {
     pub fn is_known_command(&mut self, name: &str) -> bool {
         self.funcs.contains_key(name) || self.aliases.contains_key(name) || crate::builtins::is_builtin(name) || self.find_command(name).is_some()
     }
+}
+
+/// Scan all directories in `path` (colon-separated) in parallel across worker
+/// threads and return a sorted, deduplicated list of entry names.
+pub fn scan_path_commands(path: &str) -> Vec<String> {
+    let dirs: Vec<&str> = path
+        .split(':')
+        .map(|d| if d.is_empty() { "." } else { d })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(dirs.len())
+        .min(8);
+
+    let mut out = if workers <= 1 || dirs.len() < 4 {
+        let mut v = Vec::new();
+        for dir in dirs {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    v.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        v
+    } else {
+        let chunk_size = dirs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = dirs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        for &dir in chunk {
+                            if let Ok(rd) = std::fs::read_dir(dir) {
+                                for e in rd.flatten() {
+                                    local.push(e.file_name().to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    };
+    out.sort_unstable();
+    out.dedup();
+    out
 }

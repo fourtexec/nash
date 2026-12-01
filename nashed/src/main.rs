@@ -1,8 +1,10 @@
 //! nashed - package and version manager for the nash shell.
 
 mod manager;
+mod plugin;
 mod release;
 mod sys;
+mod zip;
 
 const USAGE: &str = "\
 usage: nashed <command> [options]
@@ -13,6 +15,7 @@ commands:
   update self [dev | VERSION] update nashed itself
   list [self]                 list releases available for this platform
   uninstall                   uninstall nash
+  plugin <subcommand> [...]   manage .nap plugins for nash
 
 options:
   -V, --version               print version and exit
@@ -46,6 +49,7 @@ fn main() {
         Some("update") => manager::cmd_update(&args[2..]),
         Some("uninstall") => manager::cmd_uninstall(&args[2..]),
         Some("list") => manager::cmd_list(&args[2..]),
+        Some("plugin") => plugin::cmd_plugin(&args[2..]),
         Some(other) => {
             eprintln!("nashed: unknown command `{}'\n\n{}", other, USAGE);
             2

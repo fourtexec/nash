@@ -1,0 +1,90 @@
+# bookmarks - example nash plugin (.nap)
+#
+# Commands:
+#   mark [name]     save the current directory as a bookmark (defaults to folder name)
+#   jump <name>     cd into a saved bookmark
+#   marks           list all saved bookmarks (alias: bm)
+#   unmark <name>   delete a saved bookmark
+
+source "$NASH_PLUGIN_DIR/lib/store.nash"
+
+fn mark(name="") {
+    if [ -z "$name" ]; then
+        name=$(path basename "$PWD")
+    fi
+    if [ -z "$name" ] || [[ "$name" == *[[:space:]]* ]] || [[ "$name" == */* ]]; then
+        echo "mark: invalid bookmark name: $name" >&2
+        return 1
+    fi
+    _bm_save "$name" "$PWD"
+    NASH_BOOKMARK_ACTIVE="$name"
+    echo "marked $name -> $PWD"
+}
+
+fn jump(name) {
+    local target
+    target=$(_bm_lookup "$name")
+    if [ -z "$target" ]; then
+        echo "jump: unknown bookmark: $name" >&2
+        return 1
+    fi
+    if [ ! -d "$target" ]; then
+        echo "jump: directory no longer exists: $target" >&2
+        return 1
+    fi
+    cd "$target"
+}
+
+marks() {
+    local file k v count=0
+    file=$(_bm_db_file)
+    if [ ! -f "$file" ]; then
+        echo "no bookmarks saved (use \`mark [name]' to add one)"
+        return 0
+    fi
+    while IFS='	' read -r k v; do
+        [ -z "$k" ] && continue
+        printf '%-16s -> %s\n' "$k" "$v"
+        count=$((count + 1))
+    done < "$file"
+    if [ "$count" -eq 0 ]; then
+        echo "no bookmarks saved (use \`mark [name]' to add one)"
+    fi
+}
+
+fn unmark(name) {
+    if _bm_delete "$name"; then
+        if [ "${NASH_BOOKMARK_ACTIVE:-}" = "$name" ]; then
+            unset NASH_BOOKMARK_ACTIVE
+        fi
+        echo "removed bookmark: $name"
+    else
+        echo "unmark: unknown bookmark: $name" >&2
+        return 1
+    fi
+}
+
+_bm_on_chpwd() {
+    local active
+    if active=$(_bm_find_by_dir "$PWD"); then
+        NASH_BOOKMARK_ACTIVE="$active"
+    else
+        unset NASH_BOOKMARK_ACTIVE
+    fi
+}
+
+_bm_complete() {
+    local cur="${COMP_WORDS[$COMP_CWORD]:-}"
+    local n
+    COMPREPLY=()
+    while read -r n; do
+        [ -z "$n" ] && continue
+        if [[ "$n" == "$cur"* ]]; then
+            COMPREPLY+=("$n")
+        fi
+    done <<< "$(_bm_names)"
+}
+
+alias bm='marks'
+complete -F _bm_complete jump unmark
+chpwd_functions+=(_bm_on_chpwd)

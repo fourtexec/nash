@@ -388,6 +388,111 @@ pub fn git_branch<'a>(sh: &'a mut Shell, cwd: &str) -> Option<&'a str> {
     sh.git_branch_cache.as_ref().and_then(|bc| bc.branch.as_deref())
 }
 
+/// Pure, thread-safe Git repository + `HEAD` branch lookup for async background workers.
+pub fn resolve_git_snapshot(cwd: &str, git_dir_env: Option<&str>) -> crate::async_rt::AsyncGitResult {
+    let gd_owned = git_dir_env.filter(|s| !s.is_empty()).map(str::to_string);
+    let git_dir = match &gd_owned {
+        Some(gd) => {
+            let p = std::path::PathBuf::from(gd);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::path::PathBuf::from(cwd).join(p)
+            };
+            Some(abs.to_string_lossy().into_owned())
+        }
+        None => find_git_dir(cwd),
+    };
+    let head_path = git_dir.as_ref().map(|d| format!("{}/HEAD", d));
+    let mut branch = None;
+    let mut stamp = None;
+    if let Some(ref hp) = head_path {
+        stamp = std::fs::metadata(hp)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len(), m.ino())));
+        if let Ok(head) = std::fs::read_to_string(hp) {
+            let head = head.trim();
+            let b = match head.strip_prefix("ref: refs/heads/") {
+                Some(b) => b.to_string(),
+                None => head.chars().take(7).collect(),
+            };
+            branch = Some(b);
+        }
+    }
+    crate::async_rt::AsyncGitResult {
+        cwd: cwd.to_string(),
+        git_dir_env: gd_owned,
+        git_dir,
+        head_path,
+        branch,
+        stamp,
+    }
+}
+
+/// Apply an asynchronously resolved Git snapshot to `Shell`.
+/// Returns `true` if the visible branch changed for the current directory.
+pub fn apply_git_snapshot(sh: &mut Shell, res: crate::async_rt::AsyncGitResult) -> bool {
+    let cur_cwd = sh.cwd();
+    let cur_gd = var_str(sh, "GIT_DIR").filter(|s| !s.is_empty()).map(str::to_string);
+    if res.cwd != cur_cwd || res.git_dir_env != cur_gd {
+        return false;
+    }
+    let old_branch = sh.git_branch_cache.as_ref().and_then(|b| b.branch.clone());
+    let head_rc = res.head_path.map(Rc::<str>::from);
+    let dot_git = Rc::<str>::from(format!("{}/.git", res.cwd));
+    sh.git_cache = Some(GitCache {
+        cwd: res.cwd,
+        git_dir_env: res.git_dir_env,
+        git_dir: res.git_dir,
+        head_path: head_rc.clone(),
+        dot_git,
+    });
+    sh.git_branch_cache = match (head_rc, res.branch.clone()) {
+        (Some(hp), Some(b)) => Some(GitBranchCache {
+            head_path: hp,
+            branch: Some(b),
+            stamp: res.stamp,
+        }),
+        _ => None,
+    };
+    old_branch != res.branch
+}
+
+/// Kick off an asynchronous Git lookup when the current directory is not yet cached,
+/// waiting briefly (up to 2ms) so fast local repos render immediately without redraw
+/// while slow/network filesystems never block the prompt.
+pub fn prefetch_git_async(sh: &mut Shell) {
+    let cwd = sh.cwd();
+    let gd_env = var_str(sh, "GIT_DIR").filter(|s| !s.is_empty()).map(str::to_string);
+    let hit = match &sh.git_cache {
+        Some(c) if c.cwd == cwd && c.git_dir_env == gd_env => {
+            c.git_dir.is_some()
+                || (c.git_dir_env.is_none() && !std::path::Path::new(&*c.dot_git).exists())
+        }
+        _ => false,
+    };
+    if hit {
+        return;
+    }
+    sh.async_rt.request_git_lookup(cwd.clone(), gd_env.clone());
+    if let Some(res) = sh.async_rt.wait_git_briefly(std::time::Duration::from_millis(2)) {
+        apply_git_snapshot(sh, res);
+    } else {
+        // Install a temporary placeholder so the first prompt frame renders
+        // immediately without blocking on a synchronous directory walk; when
+        // the background thread finishes, `editor.rs` wakes up and redraws.
+        let dot_git = Rc::<str>::from(format!("{}/.git", cwd));
+        sh.git_cache = Some(GitCache {
+            cwd,
+            git_dir_env: gd_env,
+            git_dir: None,
+            head_path: None,
+            dot_git,
+        });
+        sh.git_branch_cache = None;
+    }
+}
+
 fn tilde_str(home: &str, p: &str) -> String {
     if home.len() > 1
         && (p == home || (p.starts_with(home) && p.as_bytes().get(home.len()) == Some(&b'/')))

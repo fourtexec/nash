@@ -1,0 +1,6 @@
+name = "bookmarks"
+version = "1.0.0"
+description = "Save and jump to named directory bookmarks"
+author = "fourtexec"
+entry = "init.nash"
+min_nash = "1.0.0"

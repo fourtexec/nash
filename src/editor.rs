@@ -40,6 +40,7 @@ enum Key {
     Eof,
     Resize,
     Interrupt,
+    AsyncReady,
     Unknown,
 }
 
@@ -171,6 +172,8 @@ struct Editor<'a> {
     search: Option<(String, Option<usize>)>,
     cwd: String,
     ls: Option<crate::colors::LsColors>,
+    pcache: Option<&'a mut crate::prompt::PromptCache>,
+    rcache: Option<&'a mut crate::prompt::PromptCache>,
 }
 
 const GIT_CMDS: &[&str] = &[
@@ -219,7 +222,31 @@ fn poll_byte(ms: i32) -> Option<u8> {
     }
 }
 
-fn read_key() -> Key {
+fn read_key_with_wake(wake_fd: i32) -> Key {
+    if wake_fd >= 0 {
+        let mut fds = [
+            libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+        ];
+        loop {
+            let r = sys::poll(&mut fds, -1);
+            if r < 0 {
+                if sys::errno() == libc::EINTR {
+                    if sys::take_pending(libc::SIGINT) {
+                        return Key::Interrupt;
+                    }
+                    return Key::Resize;
+                }
+                return Key::Eof;
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                return Key::AsyncReady;
+            }
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                break;
+            }
+        }
+    }
     let b = match sys::read_byte(0) {
         Ok(Some(b)) => b,
         Ok(None) => return Key::Eof,
@@ -1137,9 +1164,33 @@ impl<'a> Editor<'a> {
         self.rprompt = rp;
     }
 
+    fn handle_async_ready(&mut self) {
+        self.sh.async_rt.drain_wake();
+        let git_changed = self.sh.harvest_async();
+        if git_changed {
+            if let Some(pc) = self.pcache.as_deref_mut() {
+                let full = pc.render(self.sh, &["PS1"], crate::prompt::DEFAULT_PS1);
+                let last = match full.rfind('\n') {
+                    Some(i) => &full[i + 1..],
+                    None => full,
+                };
+                self.prompt = last.to_string();
+            }
+            if let Some(rc) = self.rcache.as_deref_mut() {
+                self.rprompt = rc.render(self.sh, &["RPROMPT", "RPS1"], "").to_string();
+            }
+            self.refresh();
+        }
+    }
+
     fn run(&mut self) -> Input {
         loop {
-            let key = read_key();
+            let wake_fd = self.sh.async_rt.wake_fd();
+            let key = read_key_with_wake(wake_fd);
+            if key == Key::AsyncReady {
+                self.handle_async_ready();
+                continue;
+            }
             if key == Key::Interrupt {
                 self.finish();
                 return Input::Interrupt;
@@ -1389,10 +1440,16 @@ pub fn read_plain(prompt: &str) -> Input {
     Input::Line(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub fn read_line(sh: &mut Shell, prompt: &str, rprompt: &str) -> Input {
+pub fn read_line(
+    sh: &mut Shell,
+    pcache: &mut crate::prompt::PromptCache,
+    rcache: &mut crate::prompt::PromptCache,
+) -> Input {
+    let prompt = pcache.render(sh, &["PS1"], crate::prompt::DEFAULT_PS1).to_string();
+    let rprompt = rcache.render(sh, &["RPROMPT", "RPS1"], "").to_string();
     let orig = match sys::tcgetattr(0) {
         Some(t) => t,
-        None => return read_plain(prompt),
+        None => return read_plain(&prompt),
     };
     let mut raw = orig;
     raw.c_iflag &= !(sys::BRKINT | sys::ICRNL | sys::INPCK | sys::ISTRIP | sys::IXON);
@@ -1403,7 +1460,7 @@ pub fn read_line(sh: &mut Shell, prompt: &str, rprompt: &str) -> Input {
     let _ = sys::tcsetattr(0, sys::TCSADRAIN, &raw);
     let (head, last) = match prompt.rfind('\n') {
         Some(i) => (&prompt[..=i], &prompt[i + 1..]),
-        None => ("", prompt),
+        None => ("", prompt.as_str()),
     };
     let (cols, _) = sys::term_size();
     // zsh's PROMPT_SP heuristic (Src/utils.c:preprompt): print an end-of-line
@@ -1428,7 +1485,7 @@ pub fn read_line(sh: &mut Shell, prompt: &str, rprompt: &str) -> Input {
         sh,
         prompt: last.to_string(),
         head: head.to_string(),
-        rprompt: rprompt.to_string(),
+        rprompt,
         buf: Vec::new(),
         cur: 0,
         row: 0,
@@ -1447,6 +1504,8 @@ pub fn read_line(sh: &mut Shell, prompt: &str, rprompt: &str) -> Input {
         search: None,
         cwd,
         ls: None,
+        pcache: Some(pcache),
+        rcache: Some(rcache),
     };
     ed.refresh();
     let r = ed.run();
@@ -1518,6 +1577,8 @@ mod tests {
             search: None,
             cwd: "/".to_string(),
             ls: None,
+            pcache: None,
+            rcache: None,
         }
     }
 

@@ -1273,7 +1273,7 @@ impl Parser {
                 self.expect_tok("do")?;
                 let body = self.parse_list(false)?;
                 self.expect_tok("done")?;
-                Cmd::While { cond: Box::new(cond), body: Box::new(body), until }
+                Cmd::While { cond: Box::new(cond), body: Box::new(body), until, jit: crate::jit::JitSlot::new() }
             }
             "for" => {
                 self.pos += 3;
@@ -1295,7 +1295,7 @@ impl Parser {
                     self.skip_ws();
                     self.eat(";");
                     let body = self.parse_loop_body()?;
-                    Cmd::CFor { init, cond, step, body: Box::new(body) }
+                    Cmd::CFor { init, cond, step, body: Box::new(body), jit: crate::jit::JitSlot::new() }
                 } else {
                     let var = self.peek_token().to_string();
                     if !is_name(&var) {

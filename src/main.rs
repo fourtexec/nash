@@ -4,6 +4,7 @@
 mod sys;
 mod arith;
 mod ast;
+mod async_rt;
 mod builtins;
 mod colors;
 mod cond;
@@ -13,10 +14,13 @@ mod expand;
 mod glob;
 mod highlight;
 mod history;
+mod jit;
 mod logo;
 mod parser;
+mod plugin;
 mod prompt;
 mod shell;
+mod zip;
 
 use editor::Input;
 use shell::{Flow, Shell, R};
@@ -32,7 +36,8 @@ options:
   -l, --login   act as a login shell (source ~/.profile)
   -s            read commands from standard input
   -e -u -x -f -C -a -v, -o name    set shell options (see `help')
-  --norc        do not read ~/.nashrc
+  --norc        do not read ~/.nashrc or auto-load plugins
+  --no-plugins  do not auto-load installed .nap plugins
   --logo        print the nash terminal logo and exit
   --version     print version and exit
   --help        print this help
@@ -80,6 +85,7 @@ fn finish(sh: &mut Shell, r: R) -> ! {
             }
         }
     }
+    sh.async_rt.quiesce();
     std::process::exit(status);
 }
 
@@ -128,11 +134,7 @@ fn history_expand(sh: &Shell, line: &str) -> Option<String> {
 }
 
 fn call_hook(sh: &mut Shell, name: &str, args: &[String]) {
-    if let Some(f) = sh.funcs.get(name).cloned() {
-        let st = sh.last_status;
-        let _ = sh.call_function(&f, args);
-        sh.last_status = st;
-    }
+    sh.run_hooks(name, args);
 }
 
 fn interactive_loop(sh: &mut Shell) -> R {
@@ -149,8 +151,7 @@ fn interactive_loop(sh: &mut Shell) -> R {
             sh.last_status = st;
         }
         call_hook(sh, "precmd", &[]);
-        let prompt = pcache.render(sh, &["PS1"], prompt::DEFAULT_PS1);
-        let rprompt = rcache.render(sh, &["RPROMPT", "RPS1"], "");
+        prompt::prefetch_git_async(sh);
         prompt::report_cwd(sh);
         if sh.job_control {
             unsafe {
@@ -160,7 +161,7 @@ fn interactive_loop(sh: &mut Shell) -> R {
                 }
             }
         }
-        let mut line = match editor::read_line(sh, prompt, rprompt) {
+        let mut line = match editor::read_line(sh, &mut pcache, &mut rcache) {
             Input::Eof => {
                 if sh.jobs.iter().any(|j| j.stopped()) && !warned_jobs {
                     err!("\nnash: there are stopped jobs\n");
@@ -221,7 +222,10 @@ fn interactive_loop(sh: &mut Shell) -> R {
         sh.loop_depth = 0;
         sh.last_duration_ms = dur;
         if !line.starts_with(' ') {
-            sh.history.add(history::Entry::new(line.trim_end().to_string(), cwd, ts, exit.unwrap_or(sh.last_status), dur));
+            let entry = history::Entry::new(line.trim_end().to_string(), cwd, ts, exit.unwrap_or(sh.last_status), dur);
+            if let Some((path, formatted)) = sh.history.add_deferred(entry) {
+                sh.async_rt.enqueue_history_append(path, formatted);
+            }
         }
         if let Some(s) = exit {
             return Err(Flow::Exit(s));
@@ -229,7 +233,7 @@ fn interactive_loop(sh: &mut Shell) -> R {
     }
 }
 
-fn setup_interactive(sh: &mut Shell, norc: bool, login: bool, restore_dir: bool) {
+fn setup_interactive(sh: &mut Shell, norc: bool, no_plugins: bool, login: bool, restore_dir: bool) {
     sh.interactive = true;
     sh.opts.autocd = true;
     // Expose the built-in prompt as a normal PS1 string, like bash/zsh do.
@@ -281,6 +285,9 @@ fn setup_interactive(sh: &mut Shell, norc: bool, login: bool, restore_dir: bool)
                 std::process::exit(s);
             }
         }
+        if !no_plugins {
+            sh.autoload_plugins();
+        }
     }
     // Start where the previous session left off, unless the terminal was
     // deliberately opened somewhere other than the home directory.
@@ -294,6 +301,11 @@ fn setup_interactive(sh: &mut Shell, norc: bool, login: bool, restore_dir: bool)
             }
         }
     }
+    if let Some(path) = sh.get("PATH") {
+        if !path.is_empty() {
+            sh.async_rt.request_path_scan(path);
+        }
+    }
 }
 
 fn main() {
@@ -305,6 +317,7 @@ fn main() {
     let mut force_interactive = false;
     let mut login = args.first().map(|a| a.starts_with('-')).unwrap_or(false);
     let mut norc = false;
+    let mut no_plugins = false;
     let mut from_stdin = false;
     let mut i = 1;
     let mut want_command = false;
@@ -324,6 +337,7 @@ fn main() {
                 return;
             }
             "--norc" => norc = true,
+            "--no-plugins" => no_plugins = true,
             "--login" => login = true,
             "--" => {
                 i += 1;
@@ -389,7 +403,7 @@ fn main() {
         }
         sh.pos_params = rest.iter().skip(1).cloned().collect();
         if force_interactive {
-            setup_interactive(&mut sh, norc, login, false);
+            setup_interactive(&mut sh, norc, no_plugins, login, false);
         }
         let r = sh.run_source(&cmd, "nash");
         finish(&mut sh, r);
@@ -410,7 +424,7 @@ fn main() {
     }
     sh.pos_params = rest.to_vec();
     if force_interactive || (sys::isatty(0) && sys::isatty(2)) {
-        setup_interactive(&mut sh, norc, login, true);
+        setup_interactive(&mut sh, norc, no_plugins, login, true);
         let r = interactive_loop(&mut sh);
         finish(&mut sh, r);
     }
