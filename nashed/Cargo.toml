@@ -1,6 +1,6 @@
 [package]
 name = "nashed"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Package and version manager for the nash shell"
 license = "MIT"
