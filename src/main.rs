@@ -301,11 +301,6 @@ fn setup_interactive(sh: &mut Shell, norc: bool, no_plugins: bool, login: bool, 
             }
         }
     }
-    if let Some(path) = sh.get("PATH") {
-        if !path.is_empty() {
-            sh.async_rt.request_path_scan(path);
-        }
-    }
 }
 
 fn main() {

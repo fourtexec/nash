@@ -595,6 +595,7 @@ impl<'a> Editor<'a> {
             let t = self.text();
             if let Some(s) = self.sh.history.suggest(&t, &self.cwd) {
                 self.suggestion = s[t.len()..].to_string();
+                self.sh.maybe_prefetch_path_scan();
             } else if !t.contains(char::is_whitespace) && !t.is_empty() {
                 // fish-style: suggest a command name when nothing in history matches
                 let names = self.sh.command_names();

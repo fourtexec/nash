@@ -4,11 +4,10 @@
 //! At interactive startup, `nash` auto-loads enabled `*.nap` archives from
 //! `$NASH_PLUGINS_DIR` (default: `~/.local/share/nash/plugins`).
 
-use crate::shell::{Flow, Shell, Val};
+use crate::shell::{fx_map, Flow, FxHashMap, PluginRollback, Shell, Val};
 use crate::zip::{self, ZipArchive};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -238,19 +237,161 @@ fn inspect_nap(path: &Path) -> Result<(ZipArchive, PluginManifest), String> {
     Ok((arch, manifest))
 }
 
-fn archive_stamp(path: &Path) -> Result<String, String> {
+fn archive_meta(path: &Path, canon_dir: &Path, fname: &str, is_symlink: bool) -> Result<(String, u64, u64, u32), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    let canon = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    let mtime = meta
+    let archive_abs = if is_symlink {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        canon_dir.join(fname).to_string_lossy().into_owned()
+    };
+    let (mtime_sec, mtime_nsec) = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| format!("{}.{}", d.as_secs(), d.subsec_nanos()))
-        .unwrap_or_else(|| "0.0".into());
-    Ok(format!("{}\t{}\t{}", canon, meta.len(), mtime))
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Ok((archive_abs, meta.len(), mtime_sec, mtime_nsec))
+}
+
+#[inline]
+fn format_archive_stamp(archive_abs: &str, len: u64, mtime_sec: u64, mtime_nsec: u32) -> String {
+    format!("{}\t{}\t{}.{}", archive_abs, len, mtime_sec, mtime_nsec)
+}
+
+#[inline]
+fn is_clean_entry_rel(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('/')
+        && !entry.contains('\\')
+        && !entry.contains('\0')
+        && !entry.contains(['\t', '\n', '\r'])
+        && entry.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+#[inline]
+fn has_ctrl_or_tab(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\t' || b == b'\n' || b == b'\r' || b == 0)
+}
+
+#[derive(Clone)]
+struct IndexEntry {
+    archive_abs: String,
+    len: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    manifest: PluginManifest,
+}
+
+fn read_plugin_index(cache_root: &Path) -> FxHashMap<String, IndexEntry> {
+    let mut map = fx_map();
+    let Ok(text) = std::fs::read_to_string(cache_root.join(".nap_index")) else {
+        return map;
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("idx1") {
+        return map;
+    }
+    for line in lines {
+        let mut cols = line.split('\t');
+        let (
+            Some(stem),
+            Some(archive_abs),
+            Some(len_s),
+            Some(sec_s),
+            Some(nsec_s),
+            Some(name),
+            Some(version),
+            Some(entry),
+            Some(min_raw),
+        ) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        )
+        else {
+            continue;
+        };
+        if cols.next().is_some()
+            || !is_valid_plugin_name(stem)
+            || !is_valid_plugin_name(name)
+            || !is_clean_entry_rel(entry)
+        {
+            continue;
+        }
+        let (Ok(len), Ok(mtime_sec), Ok(mtime_nsec)) = (
+            len_s.parse::<u64>(),
+            sec_s.parse::<u64>(),
+            nsec_s.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let min_nash = if min_raw.is_empty() {
+            None
+        } else {
+            Some(min_raw.to_string())
+        };
+        map.insert(
+            stem.to_string(),
+            IndexEntry {
+                archive_abs: archive_abs.to_string(),
+                len,
+                mtime_sec,
+                mtime_nsec,
+                manifest: PluginManifest {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    entry: entry.to_string(),
+                    min_nash,
+                },
+            },
+        );
+    }
+    map
+}
+
+fn write_plugin_index(cache_root: &Path, entries: &BTreeMap<String, IndexEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(cache_root).is_err() {
+        return;
+    }
+    let mut body = String::from("idx1\n");
+    for (stem, e) in entries {
+        if has_ctrl_or_tab(stem)
+            || has_ctrl_or_tab(&e.archive_abs)
+            || has_ctrl_or_tab(&e.manifest.name)
+            || has_ctrl_or_tab(&e.manifest.version)
+            || has_ctrl_or_tab(&e.manifest.entry)
+            || e.manifest.min_nash.as_deref().is_some_and(has_ctrl_or_tab)
+        {
+            continue;
+        }
+        let min = e.manifest.min_nash.as_deref().unwrap_or("");
+        body.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            stem,
+            e.archive_abs,
+            e.len,
+            e.mtime_sec,
+            e.mtime_nsec,
+            e.manifest.name,
+            e.manifest.version,
+            e.manifest.entry,
+            min
+        ));
+    }
+    let index_path = cache_root.join(".nap_index");
+    let _ = crate::sys::write_atomic_private(&index_path.to_string_lossy(), body.as_bytes());
 }
 
 fn format_stamp_file(stamp: &str, manifest: &PluginManifest) -> String {
@@ -355,19 +496,24 @@ struct PreparedPlugin {
     runtime_dir: PathBuf,
     entry_path: PathBuf,
     archive_abs: String,
+    from_index: bool,
 }
 
-fn prepare_plugin(path: &Path, cache_root: &Path, current_ver: &str) -> Result<PreparedPlugin, String> {
-    let stamp = archive_stamp(path)?;
-    let archive_abs = std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+fn prepare_plugin_cold(
+    path: &Path,
+    stem: &str,
+    cache_root: &Path,
+    current_ver: &str,
+    archive_abs: String,
+    len: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+) -> Result<PreparedPlugin, String> {
+    let stamp = format_archive_stamp(&archive_abs, len, mtime_sec, mtime_nsec);
 
     // Warm-cache fast path: avoid reading or decompressing the .nap ZIP at all
     // when the archive metadata (path, size, mtime) matches the cached stamp.
-    let stem = fallback_name_from_path(path);
-    if let Some((manifest, runtime_dir, entry_path)) = try_read_warm_cache(cache_root, &stem, &stamp) {
+    if let Some((manifest, runtime_dir, entry_path)) = try_read_warm_cache(cache_root, stem, &stamp) {
         if let Some(ref req) = manifest.min_nash {
             check_min_nash(current_ver, req)?;
         }
@@ -376,6 +522,7 @@ fn prepare_plugin(path: &Path, cache_root: &Path, current_ver: &str) -> Result<P
             runtime_dir,
             entry_path,
             archive_abs,
+            from_index: false,
         });
     }
 
@@ -406,6 +553,7 @@ fn prepare_plugin(path: &Path, cache_root: &Path, current_ver: &str) -> Result<P
         runtime_dir,
         entry_path,
         archive_abs,
+        from_index: false,
     })
 }
 
@@ -441,10 +589,12 @@ impl SavedVars {
 impl Shell {
     /// Directory where installed `.nap` plugin archives are stored.
     pub fn plugins_dir(&mut self) -> String {
-        match self.get("NASH_PLUGINS_DIR") {
-            Some(d) if !d.is_empty() => d,
-            _ => format!("{}/plugins", self.data_dir()),
+        if let Some(d) = self.get_cow("NASH_PLUGINS_DIR") {
+            if !d.is_empty() {
+                return d.into_owned();
+            }
         }
+        format!("{}/plugins", self.data_dir())
     }
 
     /// Run a named shell hook (`precmd`, `preexec`, `chpwd`): invokes the
@@ -473,102 +623,292 @@ impl Shell {
     }
 
     /// Auto-load all enabled `*.nap` plugins from the plugins directory at startup.
-    /// Archive validation and extraction run in parallel across worker threads
-    /// (joined before sourcing), then scripts are sourced sequentially in
-    /// deterministic sorted order on the main shell thread.
+    /// Warm plugins resolve from a single consolidated `.nap_index` with zero
+    /// thread spawning or per-archive ZIP parsing. Cold or changed archives fall
+    /// back to parallel ZIP validation/extraction across worker threads, then all
+    /// scripts are sourced sequentially in deterministic sorted order.
     pub fn autoload_plugins(&mut self) {
-        if self.get("NASH_NO_PLUGINS").as_deref() == Some("1") {
+        if self.get_cow("NASH_NO_PLUGINS").as_deref() == Some("1") {
             return;
         }
         let dir = self.plugins_dir();
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return;
         };
-        let mut archives: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("nap"))
-            .collect();
-        archives.sort();
 
-        let pending: Vec<PathBuf> = archives
-            .into_iter()
-            .filter(|path| {
-                let stem = fallback_name_from_path(path);
-                !self.loaded_plugins.iter().any(|n| n == &stem)
-            })
-            .collect();
+        struct PendingArchive {
+            path: PathBuf,
+            fname: String,
+            stem: String,
+            is_symlink: bool,
+        }
+
+        let mut pending: Vec<PendingArchive> = Vec::new();
+        for entry in rd.flatten() {
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if !fname.ends_with(".nap") {
+                continue;
+            }
+            let path = entry.path();
+            let is_symlink = match entry.file_type() {
+                Ok(ft) if ft.is_file() => false,
+                Ok(ft) if ft.is_dir() => continue,
+                _ => {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    true
+                }
+            };
+            let stem = &fname[..fname.len() - 4];
+            if self.loaded_plugins.iter().any(|n| n == stem) {
+                continue;
+            }
+            pending.push(PendingArchive {
+                path,
+                fname: fname.to_string(),
+                stem: stem.to_string(),
+                is_symlink,
+            });
+        }
         if pending.is_empty() {
             return;
         }
+        pending.sort_by(|a, b| a.path.cmp(&b.path));
 
         let cache_root = PathBuf::from(&dir).join(".cache");
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| PathBuf::from(&dir));
         let current_ver = crate::version();
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8);
+        let mut index = read_plugin_index(&cache_root);
+        let mut index_dirty = false;
 
-        let prepared: Vec<(PathBuf, Result<PreparedPlugin, String>)> =
-            if pending.len() >= 2 && threads > 1 {
-                let workers = threads.min(pending.len());
-                let chunk_size = (pending.len() + workers - 1) / workers;
-                let mut results: Vec<(usize, Result<PreparedPlugin, String>)> =
-                    Vec::with_capacity(pending.len());
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for (chunk_idx, chunk) in pending.chunks(chunk_size).enumerate() {
-                        let base = chunk_idx * chunk_size;
-                        let cache_ref = &cache_root;
-                        handles.push(s.spawn(move || {
-                            let mut local = Vec::with_capacity(chunk.len());
-                            for (offset, p) in chunk.iter().enumerate() {
-                                local.push((base + offset, prepare_plugin(p, cache_ref, current_ver)));
-                            }
-                            local
-                        }));
-                    }
-                    for h in handles {
-                        if let Ok(part) = h.join() {
-                            results.extend(part);
+        struct ColdItem<'a> {
+            slot: usize,
+            pending: &'a PendingArchive,
+            archive_abs: String,
+            len: u64,
+            mtime_sec: u64,
+            mtime_nsec: u32,
+        }
+
+        let mut prepared: Vec<Option<Result<PreparedPlugin, String>>> =
+            (0..pending.len()).map(|_| None).collect();
+        let mut meta_table: Vec<Option<(String, u64, u64, u32)>> =
+            vec![None; pending.len()];
+        let mut cold: Vec<ColdItem<'_>> = Vec::new();
+
+        for (slot, item) in pending.iter().enumerate() {
+            let Ok((archive_abs, len, mtime_sec, mtime_nsec)) =
+                archive_meta(&item.path, &canon_dir, &item.fname, item.is_symlink)
+            else {
+                prepared[slot] = Some(Err(format!("failed to stat {}", item.path.display())));
+                continue;
+            };
+            if let Some(hit) = index.get(&item.stem) {
+                if hit.archive_abs == archive_abs
+                    && hit.len == len
+                    && hit.mtime_sec == mtime_sec
+                    && hit.mtime_nsec == mtime_nsec
+                {
+                    if let Some(ref req) = hit.manifest.min_nash {
+                        if let Err(e) = check_min_nash(current_ver, req) {
+                            prepared[slot] = Some(Err(e));
+                            continue;
                         }
                     }
-                });
-                results.sort_by_key(|(idx, _)| *idx);
-                pending
-                    .into_iter()
-                    .zip(results.into_iter().map(|(_, r)| r))
-                    .collect()
-            } else {
-                pending
-                    .into_iter()
-                    .map(|p| {
-                        let r = prepare_plugin(&p, &cache_root, current_ver);
-                        (p, r)
-                    })
-                    .collect()
-            };
+                    let runtime_dir = cache_root.join(&hit.manifest.name);
+                    let entry_path = runtime_dir.join(&hit.manifest.entry);
+                    meta_table[slot] = Some((archive_abs.clone(), len, mtime_sec, mtime_nsec));
+                    prepared[slot] = Some(Ok(PreparedPlugin {
+                        manifest: hit.manifest.clone(),
+                        runtime_dir,
+                        entry_path,
+                        archive_abs,
+                        from_index: true,
+                    }));
+                    continue;
+                }
+            }
+            meta_table[slot] = Some((archive_abs.clone(), len, mtime_sec, mtime_nsec));
+            cold.push(ColdItem {
+                slot,
+                pending: item,
+                archive_abs,
+                len,
+                mtime_sec,
+                mtime_nsec,
+            });
+        }
 
-        for (path, res) in prepared {
+        if !cold.is_empty() {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8);
+            let cold_results: Vec<(usize, Result<PreparedPlugin, String>)> =
+                if cold.len() >= 2 && threads > 1 {
+                    let workers = threads.min(cold.len());
+                    let chunk_size = cold.len().div_ceil(workers);
+                    let mut out = Vec::with_capacity(cold.len());
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for chunk in cold.chunks(chunk_size) {
+                            let cache_ref = &cache_root;
+                            handles.push(s.spawn(move || {
+                                let mut local = Vec::with_capacity(chunk.len());
+                                for c in chunk {
+                                    let r = prepare_plugin_cold(
+                                        &c.pending.path,
+                                        &c.pending.stem,
+                                        cache_ref,
+                                        current_ver,
+                                        c.archive_abs.clone(),
+                                        c.len,
+                                        c.mtime_sec,
+                                        c.mtime_nsec,
+                                    );
+                                    local.push((c.slot, r));
+                                }
+                                local
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                out.extend(part);
+                            }
+                        }
+                    });
+                    out
+                } else {
+                    cold.into_iter()
+                        .map(|c| {
+                            let r = prepare_plugin_cold(
+                                &c.pending.path,
+                                &c.pending.stem,
+                                &cache_root,
+                                current_ver,
+                                c.archive_abs,
+                                c.len,
+                                c.mtime_sec,
+                                c.mtime_nsec,
+                            );
+                            (c.slot, r)
+                        })
+                        .collect()
+                };
+
+            for (slot, res) in cold_results {
+                if let Ok(ref prep) = res {
+                    if let Some((ref archive_abs, len, mtime_sec, mtime_nsec)) = meta_table[slot] {
+                        index.insert(
+                            pending[slot].stem.clone(),
+                            IndexEntry {
+                                archive_abs: archive_abs.clone(),
+                                len,
+                                mtime_sec,
+                                mtime_nsec,
+                                manifest: prep.manifest.clone(),
+                            },
+                        );
+                        index_dirty = true;
+                    }
+                }
+                prepared[slot] = Some(res);
+            }
+        }
+
+        for (slot, res_opt) in prepared.into_iter().enumerate() {
+            let item = &pending[slot];
+            let res = res_opt.unwrap_or_else(|| Err("plugin preparation failed".into()));
             match res {
-                Ok(prep) => {
-                    if let Err(e) = self.source_prepared_plugin(prep) {
-                        sherr!("plugin: failed to load `{}`: {}", path.display(), e);
+                Ok(mut prep) => {
+                    let mut entry_bytes = std::fs::read(&prep.entry_path);
+                    if entry_bytes
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        && prep.from_index
+                    {
+                        if let Some((archive_abs, len, mtime_sec, mtime_nsec)) =
+                            meta_table[slot].clone()
+                        {
+                            match prepare_plugin_cold(
+                                &item.path,
+                                &item.stem,
+                                &cache_root,
+                                current_ver,
+                                archive_abs.clone(),
+                                len,
+                                mtime_sec,
+                                mtime_nsec,
+                            ) {
+                                Ok(rebuilt) => {
+                                    index.insert(
+                                        item.stem.clone(),
+                                        IndexEntry {
+                                            archive_abs,
+                                            len,
+                                            mtime_sec,
+                                            mtime_nsec,
+                                            manifest: rebuilt.manifest.clone(),
+                                        },
+                                    );
+                                    index_dirty = true;
+                                    prep = rebuilt;
+                                    entry_bytes = std::fs::read(&prep.entry_path);
+                                }
+                                Err(e) => {
+                                    sherr!("plugin: failed to load `{}`: {}", item.path.display(), e);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let src = match entry_bytes {
+                        Ok(b) => match String::from_utf8(b) {
+                            Ok(s) => s,
+                            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                        },
+                        Err(e) => {
+                            sherr!(
+                                "plugin: failed to load `{}`: {}: {}",
+                                item.path.display(),
+                                prep.entry_path.display(),
+                                e
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(e) = self.source_prepared_plugin(prep, src) {
+                        sherr!("plugin: failed to load `{}`: {}", item.path.display(), e);
                     }
                 }
                 Err(e) => {
-                    sherr!("plugin: failed to load `{}`: {}", path.display(), e);
+                    sherr!("plugin: failed to load `{}`: {}", item.path.display(), e);
                 }
             }
         }
+
+        if index_dirty {
+            let mut sorted: BTreeMap<String, IndexEntry> = BTreeMap::new();
+            for item in &pending {
+                if let Some(e) = index.remove(&item.stem) {
+                    sorted.insert(item.stem.clone(), e);
+                }
+            }
+            write_plugin_index(&cache_root, &sorted);
+        }
     }
 
-    fn source_prepared_plugin(&mut self, prep: PreparedPlugin) -> Result<(), String> {
+    fn source_prepared_plugin(&mut self, prep: PreparedPlugin, src: String) -> Result<(), String> {
         let PreparedPlugin {
             manifest,
             runtime_dir,
             entry_path,
             archive_abs,
+            from_index: _,
         } = prep;
 
         if self.loaded_plugins.iter().any(|n| n == &manifest.name) {
@@ -578,14 +918,7 @@ impl Shell {
         let runtime_str = runtime_dir.to_string_lossy().into_owned();
         let entry_str = entry_path.to_string_lossy().into_owned();
 
-        let prev_funcs: HashSet<String> = self.funcs.keys().cloned().collect();
-        let prev_aliases: HashSet<String> = self.aliases.keys().cloned().collect();
-        let prev_comps: HashSet<String> = self
-            .completions
-            .keys()
-            .chain(self.completion_funcs.keys())
-            .cloned()
-            .collect();
+        let prev_rb = self.plugin_rollback.replace(PluginRollback::new());
 
         let saved_vars = SavedVars::push(
             self,
@@ -597,8 +930,12 @@ impl Shell {
             ],
         );
 
-        let res = self.source_file(&entry_str, &[]);
+        let res = self.source_text(&entry_str, src, &[]);
         saved_vars.restore(self);
+        let rb = self.plugin_rollback.take();
+        if let Some(prev) = prev_rb {
+            self.plugin_rollback = Some(prev);
+        }
 
         let failed = match res {
             Ok(0) => None,
@@ -610,34 +947,8 @@ impl Shell {
         };
 
         if let Some(reason) = failed {
-            let added_funcs: Vec<String> = self
-                .funcs
-                .keys()
-                .filter(|k| !prev_funcs.contains(*k))
-                .cloned()
-                .collect();
-            let added_aliases: Vec<String> = self
-                .aliases
-                .keys()
-                .filter(|k| !prev_aliases.contains(*k))
-                .cloned()
-                .collect();
-            let added_comps: Vec<String> = self
-                .completions
-                .keys()
-                .chain(self.completion_funcs.keys())
-                .filter(|k| !prev_comps.contains(*k))
-                .cloned()
-                .collect();
-            for f in added_funcs {
-                self.funcs.remove(&f);
-            }
-            for a in added_aliases {
-                Rc::make_mut(&mut self.aliases).remove(&a);
-            }
-            for c in added_comps {
-                self.completions.remove(&c);
-                self.completion_funcs.remove(&c);
+            if let Some(rb) = rb {
+                self.apply_plugin_rollback(rb);
             }
             return Err(reason);
         }

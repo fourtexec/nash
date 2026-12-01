@@ -458,9 +458,40 @@ pub fn apply_git_snapshot(sh: &mut Shell, res: crate::async_rt::AsyncGitResult) 
     old_branch != res.branch
 }
 
-/// Kick off an asynchronous Git lookup when the current directory is not yet cached,
-/// waiting briefly (up to 2ms) so fast local repos render immediately without redraw
-/// while slow/network filesystems never block the prompt.
+#[cfg(target_os = "linux")]
+fn is_local_fs(path: &str) -> bool {
+    let Ok(cpath) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    !matches!(
+        st.f_type as u64,
+        0x6969       // NFS_SUPER_MAGIC
+        | 0x517b     // SMB_SUPER_MAGIC
+        | 0xfe534d42 // SMB2_MAGIC_NUMBER
+        | 0xff534d42 // CIFS_MAGIC_NUMBER
+        | 0x65735546 // FUSE_SUPER_MAGIC
+        | 0x01021997 // V9FS_MAGIC
+        | 0x5346414f // AFS_SUPER_MAGIC
+        | 0x73757245 // CODA_SUPER_MAGIC
+        | 0x564c     // NCP_SUPER_MAGIC
+        | 0x00c36400 // CEPH_SUPER_MAGIC
+        | 0x7461636f // OCFS2_SUPER_MAGIC
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_local_fs(_path: &str) -> bool {
+    false
+}
+
+/// Kick off an asynchronous Git lookup when the current directory is not yet cached
+/// and resides on a potentially slow/network filesystem, waiting briefly (up to 2ms)
+/// so fast repos render immediately without redraw. Local filesystems resolve directly
+/// inside `PromptCache::render` with zero thread/pipe overhead.
 pub fn prefetch_git_async(sh: &mut Shell) {
     let cwd = sh.cwd();
     let gd_env = var_str(sh, "GIT_DIR").filter(|s| !s.is_empty()).map(str::to_string);
@@ -472,6 +503,9 @@ pub fn prefetch_git_async(sh: &mut Shell) {
         _ => false,
     };
     if hit {
+        return;
+    }
+    if is_local_fs(&cwd) && gd_env.as_deref().map(is_local_fs).unwrap_or(true) {
         return;
     }
     sh.async_rt.request_git_lookup(cwd.clone(), gd_env.clone());

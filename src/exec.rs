@@ -58,6 +58,16 @@ impl Shell {
     /// Parse and run shell source text, one complete command at a time.
     pub fn run_source(&mut self, src: &str, name: &str) -> R {
         let mut p = Parser::new(src);
+        self.run_parser(&mut p, name)
+    }
+
+    /// Parse and run owned shell source text without copying the source buffer.
+    pub fn run_source_owned(&mut self, src: String, name: &str) -> R {
+        let mut p = Parser::from_string(src);
+        self.run_parser(&mut p, name)
+    }
+
+    fn run_parser(&mut self, p: &mut Parser, name: &str) -> R {
         let mut status = self.last_status;
         loop {
             p.aliases = self.aliases.clone();
@@ -383,7 +393,7 @@ impl Shell {
                 Ok(status)
             }
             Cmd::FuncDef(f) => {
-                self.funcs.insert(f.name.clone(), f.clone());
+                self.define_func(f.name.clone(), f.clone());
                 Ok(0)
             }
             Cmd::Cond(e) => {

@@ -65,8 +65,12 @@ pub fn is_name(s: &str) -> bool {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
+        Self::from_string(src.to_string())
+    }
+
+    pub fn from_string(src: String) -> Parser {
         Parser {
-            src: src.to_string(),
+            src,
             pos: 0,
             aliases: Rc::new(HashMap::new()),
             interactive: false,
@@ -431,8 +435,27 @@ impl Parser {
                         parts.push(self.parse_backtick(true)?);
                     }
                     _ => {
-                        lit.push(c);
+                        let s = self.pos;
                         self.pos += c.len_utf8();
+                        let bytes = self.src.as_bytes();
+                        let end_b = end.filter(|ch| ch.is_ascii()).map(|ch| ch as u8);
+                        while self.pos < bytes.len() {
+                            let b = bytes[self.pos];
+                            if b < 0x80 {
+                                if matches!(b, b'\\' | b'$' | b'`') || end_b == Some(b) {
+                                    break;
+                                }
+                                self.pos += 1;
+                            } else if let Some(ch) = self.src[self.pos..].chars().next() {
+                                if Some(ch) == end {
+                                    break;
+                                }
+                                self.pos += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        lit.push_str(&self.src[s..self.pos]);
                     }
                 }
             }
@@ -963,8 +986,35 @@ impl Parser {
                     }
                 }
                 _ => {
-                    lit.push(c);
+                    let s = self.pos;
                     self.pos += c.len_utf8();
+                    let stop = self.extra_stop;
+                    let stop_b = stop.filter(|ch| ch.is_ascii()).map(|ch| ch as u8);
+                    let regex_mode = self.regex_mode;
+                    let bytes = self.src.as_bytes();
+                    while self.pos < bytes.len() {
+                        let b = bytes[self.pos];
+                        if b < 0x80 {
+                            if matches!(
+                                b,
+                                b' ' | b'\t' | b'\n' | b'\\' | b'\'' | b'"' | b'`' | b'$' | b'~'
+                            ) || stop_b == Some(b)
+                                || (!regex_mode
+                                    && matches!(b, b';' | b'&' | b'|' | b')' | b'(' | b'<' | b'>'))
+                            {
+                                break;
+                            }
+                            self.pos += 1;
+                        } else if let Some(ch) = self.src[self.pos..].chars().next() {
+                            if Some(ch) == stop {
+                                break;
+                            }
+                            self.pos += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    lit.push_str(&self.src[s..self.pos]);
                 }
             }
         }
@@ -1911,11 +1961,19 @@ mod tests {
 
     #[test]
     fn utf8_escapes_and_tokens_parse_cleanly() {
-        let mut p = Parser::new("echo 'héllo' \"wörld\" a\\é");
+        let mut p = Parser::new("echo 'héllo' \"wörld\" a\\é foo~bar");
         let cmd = p.parse_all().unwrap();
-        match cmd {
-            Cmd::List(items) => assert_eq!(items.len(), 1),
-            _ => panic!("expected list"),
-        }
+        let Cmd::List(items) = cmd else {
+            panic!("expected outer list");
+        };
+        assert_eq!(items.len(), 1);
+        let Cmd::List(inner) = &items[0].cmd else {
+            panic!("expected inner list");
+        };
+        let Cmd::Simple(sc) = &inner[0].cmd else {
+            panic!("expected simple cmd");
+        };
+        assert_eq!(sc.words.len(), 5);
+        assert_eq!(word_literal_str(&sc.words[4]), Some("foo~bar"));
     }
 }

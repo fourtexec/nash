@@ -246,6 +246,22 @@ pub(crate) struct GitBranchCache {
     pub(crate) stamp: Option<(std::time::SystemTime, u64, u64)>,
 }
 
+pub(crate) struct PluginRollback {
+    funcs: Vec<(String, Option<Rc<Func>>)>,
+    aliases: Vec<(String, Option<String>)>,
+    completions: Vec<(String, Option<Vec<String>>, Option<String>)>,
+}
+
+impl PluginRollback {
+    pub(crate) fn new() -> Self {
+        Self {
+            funcs: Vec::new(),
+            aliases: Vec::new(),
+            completions: Vec::new(),
+        }
+    }
+}
+
 fn is_locale_var(name: &str) -> bool {
     name == "LC_ALL" || name == "LC_CTYPE" || name == "LANG"
 }
@@ -283,6 +299,7 @@ pub struct Shell {
     pub completions: HashMap<String, Vec<String>>,
     pub completion_funcs: HashMap<String, String>,
     pub loaded_plugins: Vec<String>,
+    pub(crate) plugin_rollback: Option<PluginRollback>,
     pub last_duration_ms: u64,
     pub cur_text: String,
     pub path_cmds: Option<(String, Vec<String>)>,
@@ -337,6 +354,7 @@ impl Shell {
                 global.insert(k.to_string(), Var { val: Val::Str(v.to_string()), exported: true, readonly: false });
             }
         }
+        let jit_disabled = matches!(global.get("NASH_NO_JIT").map(|v| &v.val), Some(Val::Str(s)) if s == "1");
         let mut sh = Shell {
             scopes: vec![global],
             pos_params: Vec::new(),
@@ -370,6 +388,7 @@ impl Shell {
             completions: HashMap::new(),
             completion_funcs: HashMap::new(),
             loaded_plugins: Vec::new(),
+            plugin_rollback: None,
             last_duration_ms: 0,
             cur_text: String::new(),
             path_cmds: None,
@@ -392,7 +411,7 @@ impl Shell {
             env_cache_ptrs: Vec::new(),
             env_dirty: true,
             async_rt: crate::async_rt::AsyncRuntime::new(),
-            jit_disabled: std::env::var_os("NASH_NO_JIT").map(|v| v == "1").unwrap_or(false),
+            jit_disabled,
         };
         let host = sys::hostname();
         sh.hostname = host.clone();
@@ -878,6 +897,137 @@ impl Shell {
 
     pub fn is_known_command(&mut self, name: &str) -> bool {
         self.funcs.contains_key(name) || self.aliases.contains_key(name) || crate::builtins::is_builtin(name) || self.find_command(name).is_some()
+    }
+
+    pub fn maybe_prefetch_path_scan(&mut self) {
+        let Some(path) = self.get("PATH") else {
+            return;
+        };
+        if path.is_empty() || matches!(&self.path_cmds, Some((p, _)) if *p == path) {
+            return;
+        }
+        self.async_rt.request_path_scan(path);
+    }
+
+    #[inline]
+    pub fn define_func(&mut self, name: String, f: Rc<Func>) {
+        if let Some(rb) = &mut self.plugin_rollback {
+            let prev = self.funcs.insert(name.clone(), f);
+            rb.funcs.push((name, prev));
+        } else {
+            self.funcs.insert(name, f);
+        }
+    }
+
+    #[inline]
+    pub fn remove_func(&mut self, name: &str) {
+        let prev = self.funcs.remove(name);
+        if let Some(rb) = &mut self.plugin_rollback {
+            if prev.is_some() {
+                rb.funcs.push((name.to_string(), prev));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_alias(&mut self, name: String, val: String) {
+        if let Some(rb) = &mut self.plugin_rollback {
+            let prev = Rc::make_mut(&mut self.aliases).insert(name.clone(), val);
+            rb.aliases.push((name, prev));
+        } else {
+            Rc::make_mut(&mut self.aliases).insert(name, val);
+        }
+    }
+
+    #[inline]
+    pub fn remove_alias(&mut self, name: &str) -> bool {
+        let prev = Rc::make_mut(&mut self.aliases).remove(name);
+        let existed = prev.is_some();
+        if let Some(rb) = &mut self.plugin_rollback {
+            if existed {
+                rb.aliases.push((name.to_string(), prev));
+            }
+        }
+        existed
+    }
+
+    pub fn clear_aliases(&mut self) {
+        if let Some(rb) = &mut self.plugin_rollback {
+            for (k, v) in self.aliases.iter() {
+                rb.aliases.push((k.clone(), Some(v.clone())));
+            }
+        }
+        Rc::make_mut(&mut self.aliases).clear();
+    }
+
+    pub fn set_completion(&mut self, name: String, words: Option<Vec<String>>, func: Option<String>) {
+        if let Some(rb) = &mut self.plugin_rollback {
+            rb.completions.push((
+                name.clone(),
+                self.completions.get(&name).cloned(),
+                self.completion_funcs.get(&name).cloned(),
+            ));
+        }
+        if let Some(w) = words {
+            self.completions.insert(name.clone(), w);
+        }
+        if let Some(f) = func {
+            self.completion_funcs.insert(name, f);
+        }
+    }
+
+    pub fn remove_completion(&mut self, name: &str) {
+        let prev_w = self.completions.remove(name);
+        let prev_f = self.completion_funcs.remove(name);
+        if let Some(rb) = &mut self.plugin_rollback {
+            if prev_w.is_some() || prev_f.is_some() {
+                rb.completions.push((name.to_string(), prev_w, prev_f));
+            }
+        }
+    }
+
+    pub(crate) fn apply_plugin_rollback(&mut self, rb: PluginRollback) {
+        for (name, prev) in rb.funcs.into_iter().rev() {
+            match prev {
+                Some(f) => {
+                    self.funcs.insert(name, f);
+                }
+                None => {
+                    self.funcs.remove(&name);
+                }
+            }
+        }
+        if !rb.aliases.is_empty() {
+            let a = Rc::make_mut(&mut self.aliases);
+            for (name, prev) in rb.aliases.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        a.insert(name, v);
+                    }
+                    None => {
+                        a.remove(&name);
+                    }
+                }
+            }
+        }
+        for (name, prev_w, prev_f) in rb.completions.into_iter().rev() {
+            match prev_w {
+                Some(w) => {
+                    self.completions.insert(name.clone(), w);
+                }
+                None => {
+                    self.completions.remove(&name);
+                }
+            }
+            match prev_f {
+                Some(f) => {
+                    self.completion_funcs.insert(name, f);
+                }
+                None => {
+                    self.completion_funcs.remove(&name);
+                }
+            }
+        }
     }
 }
 

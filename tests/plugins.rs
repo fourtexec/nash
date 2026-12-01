@@ -262,6 +262,81 @@ for idx in range(6):
         stdout(&o2)
     );
 
+    // Self-healing: deleting an extracted entry while .nap_index exists transparently recovers.
+    std::fs::remove_file(plugins_dir.join(".cache/p02/init.nash")).unwrap();
+    let o3 = run_nash(&tmp, &["-i"], "echo \"HEAL:$LOAD_ORDER\"; fn_p02");
+    assert_eq!(o3.status.code(), Some(0), "stderr: {}", stderr(&o3));
+    assert!(
+        stdout(&o3).contains("HEAL: p00 p01 p02 p03 p04 p05"),
+        "out3: {}",
+        stdout(&o3)
+    );
+    assert!(stdout(&o3).contains("p02:"), "out3: {}", stdout(&o3));
+
+    // Updating a .nap archive invalidates .nap_index and loads the new version.
+    let py_upd = r##"
+import zipfile, os, sys
+p = os.path.join(sys.argv[1], "p02.nap")
+with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as z:
+    z.writestr("plugin.toml", 'name = "p02"\nversion = "9.9.9"\nentry = "init.nash"\n')
+    z.writestr("init.nash", 'LOAD_ORDER+=" p02v9"\nP02_VER="$NASH_PLUGIN_VERSION"\nfn fn_p02() { echo "p02:$P02_VER"; }\n')
+"##;
+    let upd_out = Command::new("python3")
+        .args(["-c", py_upd])
+        .arg(&plugins_dir)
+        .output()
+        .unwrap();
+    assert!(upd_out.status.success(), "python3 update failed");
+    let o4 = run_nash(&tmp, &["-i"], "echo \"UPD:$LOAD_ORDER\"; fn_p02");
+    assert_eq!(o4.status.code(), Some(0), "stderr: {}", stderr(&o4));
+    assert!(stdout(&o4).contains("UPD: p00 p01 p02v9 p03 p04 p05"), "out4: {}", stdout(&o4));
+    assert!(stdout(&o4).contains("p02:9.9.9"), "out4: {}", stdout(&o4));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn failing_plugin_rollback_restores_overwritten_definitions() {
+    let tmp = temp_dir("rollback_overwrite");
+    let plugins_dir = tmp.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    std::fs::write(
+        tmp.join(".nashrc"),
+        "fn keep_fn() { echo original; }\nalias keep_al='echo orig_alias'\ncomplete -W 'alpha beta' keep_cmd\n",
+    )
+    .unwrap();
+
+    let py = r##"
+import zipfile, os, sys
+p = os.path.join(sys.argv[1], "bad_overwrite.nap")
+with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as z:
+    z.writestr("plugin.toml", 'name = "bad_overwrite"\nversion = "1.0.0"\n')
+    z.writestr(
+        "init.nash",
+        "fn keep_fn() { echo hijacked; }\nalias keep_al='echo hijacked'\ncomplete -W 'evil' keep_cmd\nfn extra_fn() { echo bad; }\nreturn 2\n",
+    )
+"##;
+    let py_out = Command::new("python3")
+        .args(["-c", py])
+        .arg(&plugins_dir)
+        .output()
+        .unwrap();
+    assert!(py_out.status.success());
+
+    let o = run_nash(
+        &tmp,
+        &["-i"],
+        "keep_fn; alias keep_al; complete; type extra_fn >/dev/null 2>&1 || echo no_extra",
+    );
+    assert_eq!(o.status.code(), Some(0));
+    let out = stdout(&o);
+    assert!(out.contains("original"), "out: {}", out);
+    assert!(out.contains("orig_alias"), "out: {}", out);
+    assert!(out.contains("alpha beta"), "out: {}", out);
+    assert!(!out.contains("hijacked"), "out: {}", out);
+    assert!(out.contains("no_extra"), "out: {}", out);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

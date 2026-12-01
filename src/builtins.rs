@@ -4,7 +4,6 @@ use crate::exec::ERR_TRAP;
 use crate::expand::shell_quote;
 use crate::shell::*;
 use crate::sys;
-use std::rc::Rc;
 
 pub const BUILTINS: &[&str] = &[
     ".", ":", "[", "abbr", "alias", "bg", "break", "builtin", "cd", "command", "complete", "contains", "continue", "count", "declare", "defer", "dirs", "disown", "echo", "eval", "exec", "exit", "export", "false", "fg", "functions", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "mapfile", "math", "path", "popd", "printf", "pushd", "pwd", "read", "readarray", "readonly", "realpath", "return", "set", "set_color", "setopt", "shift", "shopt", "source", "status", "string", "test", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "unsetopt", "wait", "which", "z", "zi",
@@ -660,7 +659,7 @@ impl Shell {
                         "-v" => funcs = false,
                         n => {
                             if funcs {
-                                self.funcs.remove(n);
+                                self.remove_func(n);
                             } else if let Some(i) = n.find('[').filter(|_| n.ends_with(']')) {
                                 let (vn, idx) = (&n[..i], &n[i + 1..n.len() - 1]);
                                 match self.var(vn).map(|v| v.val.clone()) {
@@ -687,7 +686,7 @@ impl Shell {
                                     st = 1;
                                 }
                             } else {
-                                self.funcs.remove(n);
+                                self.remove_func(n);
                             }
                         }
                     }
@@ -732,7 +731,7 @@ impl Shell {
                     }
                     match a.find('=') {
                         Some(i) if i > 0 => {
-                            Rc::make_mut(&mut self.aliases).insert(a[..i].to_string(), a[i + 1..].to_string());
+                            self.set_alias(a[..i].to_string(), a[i + 1..].to_string());
                         }
                         _ => match self.aliases.get(a) {
                             Some(v) => {
@@ -755,8 +754,8 @@ impl Shell {
                 let mut st = 0;
                 for a in args {
                     if a == "-a" {
-                        Rc::make_mut(&mut self.aliases).clear();
-                    } else if Rc::make_mut(&mut self.aliases).remove(a).is_none() {
+                        self.clear_aliases();
+                    } else if !self.remove_alias(a) {
                         sherr!("unalias: {}: not found", a);
                         st = 1;
                     }
@@ -960,15 +959,9 @@ impl Shell {
                 }
                 for n in names {
                     if remove {
-                        self.completions.remove(&n);
-                        self.completion_funcs.remove(&n);
-                    } else {
-                        if let Some(w) = &words {
-                            self.completions.insert(n.clone(), w.clone());
-                        }
-                        if let Some(f) = &func {
-                            self.completion_funcs.insert(n, f.clone());
-                        }
+                        self.remove_completion(&n);
+                    } else if words.is_some() || func.is_some() {
+                        self.set_completion(n, words.clone(), func.clone());
                     }
                 }
                 Ok(0)
@@ -1024,7 +1017,7 @@ impl Shell {
                 let rest = &args[i..];
                 if erase {
                     for n in rest {
-                        Rc::make_mut(&mut self.aliases).remove(n);
+                        self.remove_alias(n);
                     }
                     return Ok(0);
                 }
@@ -1034,7 +1027,7 @@ impl Shell {
                 }
                 let name = rest[0].clone();
                 let expansion = rest[1..].join(" ");
-                Rc::make_mut(&mut self.aliases).insert(name, expansion);
+                self.set_alias(name, expansion);
                 Ok(0)
             }
             "contains" => {
@@ -1101,7 +1094,7 @@ impl Shell {
                 }
                 if erase {
                     for n in names {
-                        self.funcs.remove(n);
+                        self.remove_func(n);
                     }
                     return Ok(0);
                 }
@@ -1288,16 +1281,23 @@ impl Shell {
 
     pub fn source_file(&mut self, path: &str, args: &[String]) -> R {
         let src = match std::fs::read(path) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(b) => match String::from_utf8(b) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            },
             Err(e) => {
                 sherr!("{}: {}", path, sys::strerror(e.raw_os_error().unwrap_or(0)));
                 return Ok(1);
             }
         };
+        self.source_text(path, src, args)
+    }
+
+    pub fn source_text(&mut self, path: &str, src: String, args: &[String]) -> R {
         let saved = if args.is_empty() { None } else { Some(std::mem::replace(&mut self.pos_params, args.to_vec())) };
         let saved_name = std::mem::replace(&mut self.script_name, path.to_string());
         self.source_depth += 1;
-        let r = self.run_source(&src, path);
+        let r = self.run_source_owned(src, path);
         self.source_depth -= 1;
         self.script_name = saved_name;
         if let Some(p) = saved {
