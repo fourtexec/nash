@@ -1,5 +1,6 @@
 //! Plugin manager for `nashed` (`.nap` archives — ZIP files renamed to `.nap`).
 
+use crate::packages;
 use crate::sys;
 use crate::zip::{self, ZipArchive};
 use std::collections::BTreeMap;
@@ -10,16 +11,17 @@ const PLUGIN_HELP: &str = "\
 usage: nashed plugin <subcommand> [options]
 
 subcommands:
-  list, ls                         list installed .nap plugins
-  install [-f|--force] <file.nap>  install one or more .nap plugin archives
-  remove, rm <name...>             uninstall one or more plugins and clear cache
-  enable <name...>                 enable disabled plugins for auto-loading
-  disable <name...>                disable installed plugins without deleting them
-  info <path.nap|name>             inspect metadata and files of a .nap plugin
-  pack <dir> [output.nap]          package a plugin directory into a .nap archive
-  new <name> [dir]                 create a starter plugin directory
-  dir                              print the plugins directory path
-  help                             show this help
+  list, ls                                    list installed .nap plugins
+  install [-f|--force] <file.nap|pkg[@ver]>   install local .nap archives or remote packages
+  search, available [query]                   list available packages from fourtexec/nash-packages
+  remove, rm <name...>                        uninstall one or more plugins and clear cache
+  enable <name...>                            enable disabled plugins for auto-loading
+  disable <name...>                           disable installed plugins without deleting them
+  info <path.nap|name>                        inspect metadata and files of a .nap plugin
+  pack <dir> [output.nap]                     package a plugin directory into a .nap archive
+  new <name> [dir]                            create a starter plugin directory
+  dir                                         print the plugins directory path
+  help                                        show this help
 
 A .nap plugin is a standard ZIP archive containing plugin.toml and init.nash.
 Installed plugins live in $NASH_PLUGINS_DIR (default: ~/.local/share/nash/plugins)
@@ -203,7 +205,7 @@ pub fn check_min_nash(current: &str, required: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn installed_nash_version() -> Option<String> {
+pub fn installed_nash_version() -> Option<String> {
     let bin = sys::find_in_path("nash")?;
     let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
@@ -512,6 +514,7 @@ pub fn cmd_plugin(args: &[String]) -> i32 {
         }
         "list" | "ls" => cmd_list(),
         "install" => cmd_install(&args[1..]),
+        "search" | "available" => cmd_search(&args[1..]),
         "remove" | "uninstall" | "rm" => cmd_remove(&args[1..]),
         "enable" => cmd_toggle(&args[1..], true),
         "disable" => cmd_toggle(&args[1..], false),
@@ -523,6 +526,24 @@ pub fn cmd_plugin(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+fn cmd_search(args: &[String]) -> i32 {
+    let mut query: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: nashed plugin search [query]\n\nLists available packages from github.com/fourtexec/nash-packages.");
+                return 0;
+            }
+            other if other.starts_with('-') || query.is_some() => {
+                eprintln!("nashed plugin search: unexpected argument `{}'", other);
+                return 2;
+            }
+            other => query = Some(other),
+        }
+    }
+    packages::cmd_list_packages(query, "nashed plugin search")
 }
 
 fn cmd_list() -> i32 {
@@ -643,26 +664,13 @@ fn cmd_list() -> i32 {
     0
 }
 
-fn cmd_install(args: &[String]) -> i32 {
-    let mut force = false;
-    let mut files = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => {
-                println!("usage: nashed plugin install [-f|--force] <file.nap>...");
-                return 0;
-            }
-            "-f" | "--force" => force = true,
-            _ => files.push(a.clone()),
-        }
-    }
+pub fn install_local_files(files: &[String], force: bool, ctx: &str) -> i32 {
     if files.is_empty() {
-        eprintln!("nashed plugin install: usage: nashed plugin install [-f|--force] <file.nap>...");
-        return 2;
+        return 0;
     }
     let dir = plugins_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("nashed plugin install: {}: {}", dir.display(), e);
+        eprintln!("{}: {}: {}", ctx, dir.display(), e);
         return 1;
     }
     let nash_ver = installed_nash_version();
@@ -719,14 +727,14 @@ fn cmd_install(args: &[String]) -> i32 {
         let manifest = match manifest_res {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("nashed plugin install: {}: {}", file, e);
+                eprintln!("{}: {}: {}", ctx, file, e);
                 code = 1;
                 continue;
             }
         };
         if let (Some(ref req), Some(ref cur)) = (&manifest.min_nash, &nash_ver) {
             if let Err(e) = check_min_nash(cur, req) {
-                eprintln!("nashed plugin install: {}: {}", file, e);
+                eprintln!("{}: {}: {}", ctx, file, e);
                 code = 1;
                 continue;
             }
@@ -735,8 +743,8 @@ fn cmd_install(args: &[String]) -> i32 {
         let disabled = dir.join(format!("{}.nap.disabled", manifest.name));
         if (dest.exists() || disabled.exists()) && !force {
             eprintln!(
-                "nashed plugin install: `{}' is already installed (use --force to overwrite)",
-                manifest.name
+                "{}: `{}' is already installed (use --force to overwrite)",
+                ctx, manifest.name
             );
             code = 1;
             continue;
@@ -746,7 +754,7 @@ fn cmd_install(args: &[String]) -> i32 {
         let (tmp_path, mut tmp_file) = match sys::create_temp_file(&dir_str, &tmp_prefix, 0o644) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("nashed plugin install: failed to create temp file: {}", e);
+                eprintln!("{}: failed to create temp file: {}", ctx, e);
                 code = 1;
                 continue;
             }
@@ -756,7 +764,7 @@ fn cmd_install(args: &[String]) -> i32 {
             .and_then(|_| std::fs::rename(&tmp_path, &dest));
         if let Err(e) = copy_res {
             let _ = std::fs::remove_file(&tmp_path);
-            eprintln!("nashed plugin install: failed to install `{}': {}", manifest.name, e);
+            eprintln!("{}: failed to install `{}': {}", ctx, manifest.name, e);
             code = 1;
             continue;
         }
@@ -766,6 +774,60 @@ fn cmd_install(args: &[String]) -> i32 {
             let _ = std::fs::remove_dir_all(&cache);
         }
         println!("installed plugin {} {} -> {}", manifest.name, manifest.version, dest.display());
+    }
+    code
+}
+
+fn cmd_install(args: &[String]) -> i32 {
+    let mut force = false;
+    let mut targets = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("usage: nashed plugin install [-f|--force] <file.nap|package[@version]>...");
+                return 0;
+            }
+            "-f" | "--force" => force = true,
+            other if other.starts_with('-') => {
+                eprintln!("nashed plugin install: unknown option `{}'", other);
+                return 2;
+            }
+            _ => targets.push(a.clone()),
+        }
+    }
+    if targets.is_empty() {
+        eprintln!("nashed plugin install: usage: nashed plugin install [-f|--force] <file.nap|package[@version]>...");
+        return 2;
+    }
+
+    let mut local_files = Vec::new();
+    let mut remote_specs = Vec::new();
+    for t in targets {
+        if Path::new(&t).is_file() || t.contains('/') || t.ends_with(".nap") {
+            local_files.push(t);
+        } else {
+            match packages::parse_package_spec(&t) {
+                Ok(spec) => remote_specs.push(spec),
+                Err(e) => {
+                    eprintln!("nashed plugin install: {}", e);
+                    return 2;
+                }
+            }
+        }
+    }
+
+    let mut code = 0;
+    if !local_files.is_empty() {
+        let c = install_local_files(&local_files, force, "nashed plugin install");
+        if c != 0 {
+            code = c;
+        }
+    }
+    if !remote_specs.is_empty() {
+        let c = packages::install_remote_packages(&remote_specs, force, "nashed plugin install");
+        if c != 0 {
+            code = c;
+        }
     }
     code
 }

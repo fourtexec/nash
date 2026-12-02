@@ -266,3 +266,27 @@ fn parallel_pack_install_and_list_many_plugins() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn top_level_install_accepts_local_nap_archive() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let nap_file = workspace_root.join("examples/plugins/bookmarks.nap");
+    assert!(nap_file.is_file(), "examples/plugins/bookmarks.nap must exist");
+
+    let tmp = temp_dir("top_level_nap");
+    let o = run_nashed(&tmp, &["install", nap_file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(stdout(&o).contains("installed plugin bookmarks 1.0.0"));
+    assert!(tmp.join("plugins/bookmarks.nap").is_file());
+
+    // Duplicate install without --force fails; -f succeeds
+    let o = run_nashed(&tmp, &["install", nap_file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("already installed"));
+
+    let o = run_nashed(&tmp, &["install", "-f", nap_file.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+

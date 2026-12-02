@@ -1,6 +1,7 @@
 //! nashed - package and version manager for the nash shell.
 
 mod manager;
+mod packages;
 mod plugin;
 mod release;
 mod sys;
@@ -10,16 +11,16 @@ const USAGE: &str = "\
 usage: nashed <command> [options]
 
 commands:
-  install [dev | VERSION]     install nash (latest stable, dev, or a specific version)
-  update [dev | VERSION]      update nash to the newest release or a chosen version
-  update self [dev | VERSION] update nashed itself
-  list [self]                 list releases available for this platform
-  uninstall                   uninstall nash
-  plugin <subcommand> [...]   manage .nap plugins for nash
+  install [dev | VERSION | PLUGIN]  install nash (stable, dev, version) or a plugin package
+  update [dev | VERSION]            update nash to the newest release or a chosen version
+  update self [dev | VERSION]       update nashed itself
+  list [self | packages]            list nash releases or available plugin packages
+  uninstall                         uninstall nash
+  plugin <subcommand> [...]         manage .nap plugins for nash
 
 options:
-  -V, --version               print version and exit
-  -h, --help                  print this help
+  -V, --version                     print version and exit
+  -h, --help                        print this help
 
 Run `nashed <command> --help' for command-specific options.
 ";

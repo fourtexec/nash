@@ -57,8 +57,13 @@ nashed install dev
 nashed install 1.0.1
 nashed install dev7
 
-# Install a local nash binary
+# Install a plugin package from github.com/fourtexec/nash-packages
+nashed install bookmarks
+nashed install bookmarks@dev
+
+# Install a local nash binary or .nap archive
 nashed install ./target/release/nash
+nashed install ./bookmarks.nap
 ```
 
 Options for `nashed install`:

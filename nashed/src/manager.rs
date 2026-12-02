@@ -1,5 +1,7 @@
 //! Install, update, self-update, list, and uninstall commands for `nashed`.
 
+use crate::packages::{self, InstallTarget};
+use crate::plugin;
 use crate::release::{self, Fetcher, ResolveError};
 use crate::sys;
 use std::io::Write;
@@ -13,19 +15,22 @@ const PATH_START: &str = "# >>> nash >>>";
 const PATH_END: &str = "# <<< nash <<<";
 
 const INSTALL_HELP: &str = "\
-usage: nashed install [OPTIONS] [stable | dev | VERSION | PATH]
+usage: nashed install [OPTIONS] [stable | dev | VERSION | PLUGIN[@VERSION] | PATH]
 
-Installs the nash shell from fourtexec/nash GitHub releases:
-  nashed install            install the latest stable release of nash
-  nashed install dev        install the latest development build of nash
-  nashed install VERSION    install a specific version (e.g. 1.0.1, dev7)
-  nashed install PATH       install a local nash binary (argument with `/')
+Installs the nash shell from fourtexec/nash GitHub releases, or installs
+.nap plugin packages from github.com/fourtexec/nash-packages:
+  nashed install                   install the latest stable release of nash
+  nashed install dev               install the latest development build of nash
+  nashed install VERSION           install a specific nash version (e.g. 1.0.1, dev7)
+  nashed install PLUGIN            install the latest version of a plugin package
+  nashed install PLUGIN@VERSION    install a specific version of a plugin (e.g. bookmarks@dev)
+  nashed install PATH              install a local nash binary or .nap plugin archive
 
 options:
-  --prefix DIR   install into DIR/bin (default: /usr/local, ~/.local, or $PREFIX on Termux)
+  --prefix DIR   install nash into DIR/bin (default: /usr/local, ~/.local, or $PREFIX on Termux)
   --no-chsh      do not add nash to /etc/shells or change the login shell
   --no-logo      do not add the startup logo hook to ~/.bashrc
-  --force        reinstall even if the requested version is already installed
+  -f, --force    reinstall even if the requested version or plugin is already installed
   -h, --help     show this help
 ";
 
@@ -638,7 +643,7 @@ pub fn cmd_install(args: &[String]) -> i32 {
     let mut chsh = true;
     let mut add_logo = true;
     let mut force = false;
-    let mut want: Option<String> = None;
+    let mut wants: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -654,18 +659,72 @@ pub fn cmd_install(args: &[String]) -> i32 {
             }
             "--no-chsh" => chsh = false,
             "--no-logo" => add_logo = false,
-            "--force" => force = true,
+            "-f" | "--force" => force = true,
             "-h" | "--help" => {
                 print!("{}", INSTALL_HELP);
                 return 0;
             }
-            other if other.starts_with('-') || want.is_some() => {
+            other if other.starts_with('-') => {
                 eprintln!("nashed install: unexpected argument `{}'\n{}", other, INSTALL_HELP);
                 return 2;
             }
-            other => want = Some(other.to_string()),
+            other => wants.push(other.to_string()),
         }
         i += 1;
+    }
+
+    let mut want: Option<String> = None;
+    let mut local_binary: Option<String> = None;
+
+    if wants.len() == 1 {
+        match packages::classify_install_target(&wants[0]) {
+            Ok(InstallTarget::Nash(w)) => want = w,
+            Ok(InstallTarget::LocalNashBinary(p)) => local_binary = Some(p),
+            Ok(InstallTarget::LocalPlugin(p)) => {
+                return plugin::install_local_files(&[p], force, "nashed install");
+            }
+            Ok(InstallTarget::RemotePlugin(spec)) => {
+                return packages::install_remote_packages(&[spec], force, "nashed install");
+            }
+            Err(e) => {
+                eprintln!("nashed install: {}", e);
+                return 2;
+            }
+        }
+    } else if wants.len() > 1 {
+        let mut local_plugins = Vec::new();
+        let mut remote_specs = Vec::new();
+        for w in &wants {
+            match packages::classify_install_target(w) {
+                Ok(InstallTarget::LocalPlugin(p)) => local_plugins.push(p),
+                Ok(InstallTarget::RemotePlugin(spec)) => remote_specs.push(spec),
+                Ok(InstallTarget::Nash(_)) | Ok(InstallTarget::LocalNashBinary(_)) => {
+                    eprintln!(
+                        "nashed install: unexpected argument `{}'\n{}",
+                        w, INSTALL_HELP
+                    );
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("nashed install: {}", e);
+                    return 2;
+                }
+            }
+        }
+        let mut code = 0;
+        if !local_plugins.is_empty() {
+            let c = plugin::install_local_files(&local_plugins, force, "nashed install");
+            if c != 0 {
+                code = c;
+            }
+        }
+        if !remote_specs.is_empty() {
+            let c = packages::install_remote_packages(&remote_specs, force, "nashed install");
+            if c != 0 {
+                code = c;
+            }
+        }
+        return code;
     }
 
     let (user, home) = user_home();
@@ -675,7 +734,7 @@ pub fn cmd_install(args: &[String]) -> i32 {
         return 2;
     }
 
-    if let Some(local_path) = want.as_deref().filter(|w| w.contains('/')) {
+    if let Some(ref local_path) = local_binary {
         let current = release::binary_version(&dest, "nash").ok();
         return match install_local_binary(
             local_path,
@@ -1051,6 +1110,24 @@ fn cmd_update_self(args: &[String]) -> i32 {
 }
 
 pub fn cmd_list(args: &[String]) -> i32 {
+    if args.first().map(|s| s.as_str()) == Some("packages") {
+        let mut query: Option<&str> = None;
+        for a in &args[1..] {
+            match a.as_str() {
+                "-h" | "--help" => {
+                    println!("usage: nashed list packages [query]\n\nLists available plugin packages from github.com/fourtexec/nash-packages.");
+                    return 0;
+                }
+                other if other.starts_with('-') || query.is_some() => {
+                    eprintln!("nashed list packages: unexpected argument `{}'", other);
+                    return 2;
+                }
+                other => query = Some(other),
+            }
+        }
+        return packages::cmd_list_packages(query, "nashed list packages");
+    }
+
     let mut self_mode = false;
     let mut prefix: Option<String> = None;
     let mut i = 0;
@@ -1068,7 +1145,7 @@ pub fn cmd_list(args: &[String]) -> i32 {
                 }
             }
             "-h" | "--help" => {
-                println!("usage: nashed list [self] [--prefix DIR]\n\nLists available nash (or nashed) releases for this platform.");
+                println!("usage: nashed list [self | packages [query]] [--prefix DIR]\n\nLists available nash (or nashed) releases for this platform, or plugin packages from fourtexec/nash-packages.");
                 return 0;
             }
             other => {

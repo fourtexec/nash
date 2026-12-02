@@ -65,9 +65,46 @@ fn cli_help_version_and_security() {
     assert_ne!(o.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&o.stderr).contains("script"));
 
-    // Reject invalid version names cleanly
-    let o = Command::new(bin).args(["install", "not_a_ver"]).output().unwrap();
-    assert_eq!(o.status.code(), Some(2));
+    // Reject insecure non-HTTPS URLs for package registry commands
+    for args in [
+        &["install", "bookmarks"][..],
+        &["install", "bookmarks@1.0.0"][..],
+        &["plugin", "install", "bookmarks"][..],
+        &["list", "packages"][..],
+    ] {
+        let o = Command::new(bin)
+            .args(args)
+            .env("NASH_PACKAGES_URL", "http://example.com/packages")
+            .output()
+            .unwrap();
+        assert_ne!(o.status.code(), Some(0), "expected failure for {:?}", args);
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("HTTPS"),
+            "expected HTTPS error for {:?}, got: {}",
+            args,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    // Reject invalid version names and malformed package specs cleanly
+    for args in [
+        &["install", "1.0.bad"][..],
+        &["install", "v1.0.bad"][..],
+        &["install", "nashed"][..],
+        &["install", "bookmarks@../evil"][..],
+        &["install", "bookmarks@"][..],
+        &["update", "not_a_ver"][..],
+    ] {
+        let o = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "expected exit 2 for {:?}, got {:?}, stderr: {}",
+            args,
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 
     // Uninstall removes binary and managed rc blocks
     let fake_home = tmp.join("home");
