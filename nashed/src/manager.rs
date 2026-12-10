@@ -6,7 +6,7 @@ use crate::release::{self, Fetcher, ResolveError};
 use crate::sys;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const LOGO_START: &str = "# >>> nash logo >>>";
@@ -63,23 +63,51 @@ Removes the installed nash binary, managed rc blocks, and /etc/shells entries.
 ";
 
 fn user_home() -> (String, String) {
-    let (user, pw_home) = sys::current_user();
-    let sudo_active = sys::geteuid() == 0
-        && std::env::var("SUDO_USER")
-            .map(|u| !u.is_empty() && u != "root")
-            .unwrap_or(false);
-    let home = if sudo_active {
-        pw_home
-            .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()))
-            .unwrap_or_else(|| "/".into())
+    sys::user_home()
+}
+
+fn resolve_abs_path(p: &str) -> String {
+    let raw = Path::new(p);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
     } else {
-        std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .or(pw_home)
-            .unwrap_or_else(|| "/".into())
+        raw.to_path_buf()
     };
-    (user, home)
+    let mut comps: Vec<std::ffi::OsString> = Vec::new();
+    let mut is_abs = false;
+    for c in abs.components() {
+        match c {
+            std::path::Component::RootDir => {
+                is_abs = true;
+                comps.clear();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !comps.is_empty() {
+                    comps.pop();
+                } else if !is_abs {
+                    comps.push(c.as_os_str().to_os_string());
+                }
+            }
+            std::path::Component::Normal(s) => comps.push(s.to_os_string()),
+            std::path::Component::Prefix(pre) => comps.push(pre.as_os_str().to_os_string()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if is_abs {
+        out.push("/");
+    }
+    for c in comps {
+        out.push(c);
+    }
+    let s = out.to_string_lossy().into_owned();
+    if s.is_empty() {
+        if is_abs { "/".into() } else { ".".into() }
+    } else {
+        s
+    }
 }
 
 fn same_file(a: &str, b: &str) -> bool {
@@ -111,7 +139,13 @@ fn is_android_termux() -> bool {
 
 fn default_bindir(prefix: Option<&str>, home: &str) -> String {
     if let Some(p) = prefix {
-        return format!("{}/bin", p.trim_end_matches('/'));
+        let abs = resolve_abs_path(p);
+        let trimmed = abs.trim_end_matches('/');
+        return if trimmed.is_empty() {
+            "/bin".to_string()
+        } else {
+            format!("{}/bin", trimmed)
+        };
     }
     if is_android_termux() {
         let p = std::env::var("PREFIX")
@@ -132,7 +166,8 @@ fn default_bindir(prefix: Option<&str>, home: &str) -> String {
 /// `/usr/local/bin/nash` when both exist.
 fn find_installed_nash(prefix: Option<&str>, home: &str, user: &str) -> Option<String> {
     if let Some(p) = prefix {
-        let cand = format!("{}/bin/nash", p.trim_end_matches('/'));
+        let bindir = default_bindir(Some(p), home);
+        let cand = format!("{}/nash", bindir.trim_end_matches('/'));
         return sys::is_executable(&cand).then_some(cand);
     }
     let mut cands: Vec<String> = Vec::new();
@@ -212,27 +247,40 @@ fn bashrc_logo_block(nash_bin: &str) -> String {
 
 pub fn strip_managed_block(content: &str, start_marker: &str, end_marker: &str) -> String {
     let mut out = String::with_capacity(content.len());
+    let mut pending: Vec<&str> = Vec::new();
     let mut skip = false;
     for line in content.lines() {
-        if line.trim() == start_marker {
+        if !skip && line.trim() == start_marker {
             skip = true;
-            continue;
-        }
-        if line.trim() == end_marker {
-            skip = false;
+            pending.clear();
+            pending.push(line);
             continue;
         }
         if skip {
+            if line.trim() == end_marker {
+                skip = false;
+                pending.clear();
+                continue;
+            }
+            pending.push(line);
             continue;
         }
         out.push_str(line);
         out.push('\n');
+    }
+    // If end_marker was never encountered, preserve the buffered lines untouched.
+    if skip {
+        for line in pending {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out
 }
 
 pub fn install_bashrc_logo(home: &str, nash_bin: &str) -> std::io::Result<String> {
     let bashrc = format!("{}/.bashrc", home.trim_end_matches('/'));
+    let existed = Path::new(&bashrc).exists();
     let existing = std::fs::read_to_string(&bashrc).unwrap_or_default();
     let mut updated = strip_managed_block(&existing, LOGO_START, LOGO_END);
     if !updated.is_empty() && !updated.ends_with("\n\n") {
@@ -243,6 +291,10 @@ pub fn install_bashrc_logo(home: &str, nash_bin: &str) -> std::io::Result<String
     }
     updated.push_str(&bashrc_logo_block(nash_bin));
     std::fs::write(&bashrc, updated)?;
+    if !existed {
+        let (user, _) = user_home();
+        sys::chown_to_user(&bashrc, &user);
+    }
     Ok(bashrc)
 }
 
@@ -1194,8 +1246,60 @@ pub fn cmd_uninstall(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let (_, home) = user_home();
+    let (user, home) = user_home();
     let home_trimmed = home.trim_end_matches('/');
+
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && !candidates.iter().any(|e: &String| same_file(e, &p)) {
+            candidates.push(p);
+        }
+    };
+    if let Some(ref p) = prefix {
+        let bindir = default_bindir(Some(p), &home);
+        push_unique(format!("{}/nash", bindir.trim_end_matches('/')));
+    } else {
+        if let Some(found) = sys::find_in_path("nash") {
+            push_unique(found);
+        }
+        push_unique(format!("{}/.local/bin/nash", home_trimmed));
+        let login_cand = sys::get_login_shell_for(&user);
+        if is_nash_shell_path(&login_cand) {
+            push_unique(login_cand);
+        }
+        push_unique("/usr/local/bin/nash".to_string());
+        push_unique("/data/data/com.termux/files/usr/bin/nash".to_string());
+        if let Ok(p) = std::env::var("PREFIX") {
+            if !p.is_empty() {
+                push_unique(format!("{}/bin/nash", p.trim_end_matches('/')));
+            }
+        }
+    }
+
+    // Check login shell BEFORE deleting binaries or editing /etc/shells so we never
+    // leave /etc/passwd pointing to a missing shell or break non-root `chsh`.
+    let current_login = sys::get_login_shell_for(&user);
+    let mut active_nash_login = if is_nash_shell_path(&current_login)
+        && candidates.iter().any(|c| same_file(c, &current_login))
+    {
+        Some(current_login.clone())
+    } else {
+        None
+    };
+
+    if active_nash_login.is_some() && !is_android_termux() && sys::is_executable("/bin/sh") {
+        let switched = if sys::geteuid() == 0 {
+            (sys::find_in_path("chsh").is_some() && run_cmd("chsh", &["-s", "/bin/sh", &user]))
+                || (sys::find_in_path("usermod").is_some()
+                    && run_cmd("usermod", &["-s", "/bin/sh", &user]))
+        } else {
+            false
+        };
+        if switched {
+            println!("changed login shell for {} back to /bin/sh", user);
+            active_nash_login = None;
+        }
+    }
 
     for rc in [
         format!("{}/.profile", home_trimmed),
@@ -1206,48 +1310,86 @@ pub fn cmd_uninstall(args: &[String]) -> i32 {
         if let Ok(s) = std::fs::read_to_string(&rc) {
             let out = strip_managed_block(&s, PATH_START, PATH_END);
             let out = strip_managed_block(&out, LOGO_START, LOGO_END);
-            let _ = std::fs::write(&rc, out);
-        }
-    }
-
-    if let Ok(s) = std::fs::read_to_string("/etc/shells") {
-        let filtered: String = s
-            .lines()
-            .filter(|l| !l.trim().ends_with("/nash"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let filtered = if s.ends_with('\n') {
-            format!("{}\n", filtered)
-        } else {
-            filtered
-        };
-        let _ = std::fs::write("/etc/shells", filtered);
-    }
-
-    let mut candidates = Vec::new();
-    if let Some(p) = prefix {
-        candidates.push(format!("{}/bin/nash", p.trim_end_matches('/')));
-    } else {
-        candidates.push(format!("{}/.local/bin/nash", home_trimmed));
-        candidates.push("/usr/local/bin/nash".to_string());
-        candidates.push("/data/data/com.termux/files/usr/bin/nash".to_string());
-        if let Ok(p) = std::env::var("PREFIX") {
-            if !p.is_empty() {
-                candidates.push(format!("{}/bin/nash", p.trim_end_matches('/')));
+            if out != s {
+                if let Err(e) = std::fs::write(&rc, out) {
+                    eprintln!("nashed uninstall: could not update {}: {}", rc, e);
+                }
             }
         }
     }
+
+    let mut removed: Vec<String> = Vec::new();
+    let mut had_error = false;
     for c in &candidates {
-        if std::fs::remove_file(c).is_ok() {
-            println!("removed {}", c);
+        if let Some(ref login) = active_nash_login {
+            if same_file(c, login) && Path::new(c).exists() {
+                eprintln!(
+                    "nashed uninstall: refusing to delete active login shell {}. Switch your login shell first:\n    chsh -s /bin/sh",
+                    c
+                );
+                had_error = true;
+                continue;
+            }
+        }
+        match std::fs::remove_file(c) {
+            Ok(()) => {
+                println!("removed {}", c);
+                removed.push(c.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("nashed uninstall: could not remove {}: {}", c, e);
+                had_error = true;
+            }
         }
     }
 
-    let current = sys::get_login_shell();
-    if current.ends_with("/nash") {
+    if !removed.is_empty() {
+        if let Ok(s) = std::fs::read_to_string("/etc/shells") {
+            let mut changed = false;
+            let kept: Vec<&str> = s
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        return true;
+                    }
+                    let keep_for_login = active_nash_login
+                        .as_deref()
+                        .map(|login| same_file(t, login))
+                        .unwrap_or(false);
+                    if keep_for_login {
+                        return true;
+                    }
+                    if removed.iter().any(|r| same_file(t, r)) {
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if changed {
+                let mut filtered = kept.join("\n");
+                if s.ends_with('\n') && !filtered.is_empty() {
+                    filtered.push('\n');
+                }
+                if let Err(e) = std::fs::write("/etc/shells", filtered) {
+                    eprintln!("nashed uninstall: could not update /etc/shells: {}", e);
+                    had_error = true;
+                }
+            }
+        }
+    }
+
+    if let Some(ref login) = active_nash_login {
         println!(
-            "nash was your login shell. Switch back with:\n    chsh -s /bin/sh\n(or another shell of your choice)"
+            "nash ({}) is still your login shell. Switch back with:\n    chsh -s /bin/sh\nand re-run `nashed uninstall'.",
+            login
         );
+    }
+    if had_error {
+        return 1;
     }
     println!("nash uninstalled. Open a new terminal to apply PATH changes.");
     0

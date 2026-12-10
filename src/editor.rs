@@ -65,15 +65,22 @@ struct Painter {
     row: usize,
     col: usize,
     cols: usize,
+    pending_wrap: bool,
 }
 
 impl Painter {
-    fn put(&mut self, c: char) {
-        if c == '\n' {
+    fn flush_wrap(&mut self) {
+        if self.pending_wrap {
             self.out.push_str("\r\n");
             self.row += 1;
             self.col = 0;
-            return;
+            self.pending_wrap = false;
+        }
+    }
+
+    fn prepare_char(&mut self, c: char) -> (char, usize) {
+        if c == '\n' {
+            return ('\n', 0);
         }
         let (s, w) = if c == '\t' {
             (' ', 1)
@@ -82,18 +89,39 @@ impl Painter {
         } else {
             (c, char_width(c))
         };
-        if self.col > 0 && self.col + w > self.cols {
+        if w > 0 {
+            self.flush_wrap();
+            if self.col > 0 && self.col + w > self.cols {
+                self.out.push_str("\r\n");
+                self.row += 1;
+                self.col = 0;
+            }
+        }
+        (s, w)
+    }
+
+    fn emit_prepared(&mut self, s: char, w: usize) {
+        if s == '\n' {
             self.out.push_str("\r\n");
             self.row += 1;
             self.col = 0;
+            self.pending_wrap = false;
+            return;
         }
         self.out.push(s);
+        if w == 0 {
+            return;
+        }
         self.col += w;
         if self.col >= self.cols {
-            self.out.push_str("\r\n");
-            self.row += 1;
-            self.col = 0;
+            self.col = self.cols.saturating_sub(1);
+            self.pending_wrap = true;
         }
+    }
+
+    fn put(&mut self, c: char) {
+        let (s, w) = self.prepare_char(c);
+        self.emit_prepared(s, w);
     }
 }
 
@@ -114,6 +142,8 @@ struct HistNav {
     pos: usize,
     /// Exclusive upper bound for the next backward scan.
     scan: usize,
+    /// Length of `history.entries` when this search started.
+    entries_len: usize,
     /// Texts already shown; older duplicates are skipped, as in fish.
     seen: std::collections::HashSet<String>,
     /// Whether `needle`/`matches`/`scan` describe the current line.
@@ -129,6 +159,7 @@ impl HistNav {
         self.matches.clear();
         self.pos = 0;
         self.scan = len;
+        self.entries_len = len;
         self.seen.clear();
         self.seen.insert(term.to_string());
         self.valid = true;
@@ -136,6 +167,7 @@ impl HistNav {
 
     /// Find the next older match, resuming the backward scan where it stopped.
     fn older(&mut self, entries: &[Entry]) -> Option<usize> {
+        self.scan = self.scan.min(entries.len());
         while self.scan > 0 {
             self.scan -= 1;
             let e = &entries[self.scan];
@@ -239,8 +271,15 @@ fn read_key_with_wake(wake_fd: i32) -> Key {
                 }
                 return Key::Eof;
             }
+            if fds[0].revents & libc::POLLNVAL != 0 {
+                return Key::Eof;
+            }
             if fds[1].revents & libc::POLLIN != 0 {
                 return Key::AsyncReady;
+            }
+            if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                fds[1].fd = -1;
+                fds[1].revents = 0;
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 break;
@@ -388,7 +427,17 @@ impl<'a> Editor<'a> {
             None => return Vec::new(),
         };
         let n = m.items.len();
-        let maxw = m.items.iter().map(|c| visible_width(&c.display)).max().unwrap_or(1).min(cols.saturating_sub(2)).max(1);
+        let sanitize = |ch: char| -> (char, usize) {
+            if ch == '\t' {
+                (' ', 1)
+            } else if ch.is_control() {
+                ('?', 1)
+            } else {
+                (ch, char_width(ch))
+            }
+        };
+        let san_width = |s: &str| -> usize { s.chars().map(|ch| sanitize(ch).1).sum() };
+        let maxw = m.items.iter().map(|c| san_width(&c.display)).max().unwrap_or(1).min(cols.saturating_sub(2)).max(1);
         let colw = maxw + 2;
         let ncols = (cols / colw).max(1);
         let nrows = n.div_ceil(ncols);
@@ -407,11 +456,11 @@ impl<'a> Editor<'a> {
                 let mut d = String::new();
                 let mut w = 0;
                 for ch in it.display.chars() {
-                    let cw = char_width(ch);
+                    let (sch, cw) = sanitize(ch);
                     if w + cw > maxw {
                         break;
                     }
-                    d.push(ch);
+                    d.push(sch);
                     w += cw;
                 }
                 let pad_len = if c + 1 < ncols && idx + 1 < n {
@@ -450,7 +499,7 @@ impl<'a> Editor<'a> {
 
     fn render_frame(&mut self, cols: usize, rows: usize) -> String {
         let cols = cols.max(1);
-        let mut p = Painter { out: String::new(), row: 0, col: 0, cols };
+        let mut p = Painter { out: String::new(), row: 0, col: 0, cols, pending_wrap: false };
         let prompt = match &self.search {
             Some((q, idx)) => format!(
                 "({}reverse-i-search)`{}': ",
@@ -483,8 +532,9 @@ impl<'a> Editor<'a> {
             // terminal resize). When resizing, recompute the reflowed prompt
             // row count under the new width so wrapped prompt rows are cleared.
             let up = if self.prompt_drawn && self.drawn_cols != cols {
+                let old_pos = measure_prompt(&self.drawn_prompt, self.drawn_cols);
                 let reflowed = measure_prompt(&self.drawn_prompt, cols);
-                let reflowed_prompt_row = reflowed.row + usize::from(reflowed.pending_wrap);
+                let reflowed_prompt_row = reflowed.row + usize::from(old_pos.pending_wrap);
                 let buf_rows = self.row.saturating_sub(self.prompt_row);
                 reflowed_prompt_row + buf_rows
             } else {
@@ -522,6 +572,7 @@ impl<'a> Editor<'a> {
         let mut cur_pos = (p.row, p.col);
         let mut last = St::Plain;
         for (i, &c) in self.buf.iter().enumerate() {
+            let (s, w) = p.prepare_char(c);
             if i == self.cur {
                 cur_pos = (p.row, p.col);
             }
@@ -530,12 +581,13 @@ impl<'a> Editor<'a> {
                 p.out.push_str(sgr(styles[i]));
                 last = styles[i];
             }
-            p.put(c);
+            p.emit_prepared(s, w);
         }
         if last != St::Plain {
             p.out.push_str("\x1b[0m");
         }
         if self.cur >= self.buf.len() {
+            p.flush_wrap();
             cur_pos = (p.row, p.col);
         }
         if !self.suggestion.is_empty() && self.cur == self.buf.len() && self.menu.is_none() && self.search.is_none() {
@@ -675,6 +727,10 @@ impl<'a> Editor<'a> {
     }
 
     fn hist_move(&mut self, up: bool) {
+        if self.hnav.valid && self.hnav.entries_len != self.sh.history.entries.len() {
+            self.hnav.valid = false;
+            self.hist_idx = None;
+        }
         if self.hist_idx.is_none() {
             if !up {
                 return;
@@ -693,6 +749,10 @@ impl<'a> Editor<'a> {
             }
             self.hnav.pos = 0;
             let i = self.hnav.matches[0];
+            if i >= self.sh.history.entries.len() {
+                self.hnav.valid = false;
+                return;
+            }
             let c = self.sh.history.entries[i].cmd.clone();
             self.set_buf(&c);
             self.hist_idx = Some(i);
@@ -708,12 +768,22 @@ impl<'a> Editor<'a> {
                 return;
             }
             let i = self.hnav.matches[self.hnav.pos];
+            if i >= self.sh.history.entries.len() {
+                self.hnav.valid = false;
+                self.hist_idx = None;
+                return;
+            }
             let c = self.sh.history.entries[i].cmd.clone();
             self.set_buf(&c);
             self.hist_idx = Some(i);
         } else if self.hnav.pos > 0 {
             self.hnav.pos -= 1;
             let i = self.hnav.matches[self.hnav.pos];
+            if i >= self.sh.history.entries.len() {
+                self.hnav.valid = false;
+                self.hist_idx = None;
+                return;
+            }
             let c = self.sh.history.entries[i].cmd.clone();
             self.set_buf(&c);
             self.hist_idx = Some(i);
@@ -955,22 +1025,28 @@ impl<'a> Editor<'a> {
                         let before: String = self.buf[..self.cur].iter().collect();
                         let trailing_space = before.ends_with(char::is_whitespace);
                         let mut words: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
-                        if words.is_empty() {
-                            words.push(String::new());
-                        }
                         let cword = if trailing_space {
-                            before.split_whitespace().count()
+                            let idx = before.split_whitespace().count();
+                            let ins = idx.min(words.len());
+                            words.insert(ins, String::new());
+                            ins
                         } else {
-                            before.split_whitespace().count().saturating_sub(1)
+                            if words.is_empty() {
+                                words.push(String::new());
+                            }
+                            before.split_whitespace().count().saturating_sub(1).min(words.len() - 1)
                         };
-                        let cword = cword.min(words.len().saturating_sub(1));
                         let _ = self.sh.set_str("COMP_LINE", line.clone());
                         let _ = self.sh.set("COMP_WORDS", crate::shell::Val::Arr(words));
-                        let _ = self.sh.set_str("COMP_POINT", self.cur.to_string());
+                        let _ = self.sh.set_str("COMP_POINT", before.len().to_string());
                         let _ = self.sh.set_str("COMP_CWORD", cword.to_string());
                         let _ = self.sh.unset_var("COMPREPLY");
                         if let Some(f) = self.sh.funcs.get(&func).cloned() {
                             let _ = self.sh.call_function(&f, &[]);
+                            if self.sh.history.entries.len() != self.hnav.entries_len {
+                                self.hnav.valid = false;
+                                self.hist_idx = None;
+                            }
                         }
                         let mut reply = Vec::new();
                         if let Some(v) = self.sh.var("COMPREPLY") {
@@ -1200,7 +1276,8 @@ impl<'a> Editor<'a> {
                 self.refresh();
                 continue;
             }
-            if self.menu.is_some() {
+            let had_menu = self.menu.is_some();
+            if had_menu {
                 let has_sel = self.menu.as_ref().map(|m| m.sel.is_some()).unwrap_or(false);
                 match key {
                     Key::Tab | Key::ShiftTab => {}
@@ -1256,12 +1333,14 @@ impl<'a> Editor<'a> {
                     // nothing and keep reading; otherwise discard what was typed
                     // and redraw the prompt in place.  No `^C`, no newline, and
                     // no change to the last exit status.
-                    if self.buf.is_empty() && self.menu.is_none() && self.search.is_none() {
+                    if self.buf.is_empty() && !had_menu && self.search.is_none() {
                         continue;
                     }
                     self.menu = None;
                     self.search = None;
                     self.suggestion.clear();
+                    self.hist_idx = None;
+                    self.hnav.valid = false;
                     self.buf.clear();
                     self.cur = 0;
                 }
@@ -1343,7 +1422,11 @@ impl<'a> Editor<'a> {
                     }
                 }
                 Key::Ctrl('k') => {
-                    let end = (self.cur..self.buf.len()).find(|&i| self.buf[i] == '\n').filter(|e| *e > self.cur).unwrap_or(self.buf.len());
+                    let end = if self.buf.get(self.cur) == Some(&'\n') {
+                        self.cur + 1
+                    } else {
+                        (self.cur..self.buf.len()).find(|&i| self.buf[i] == '\n').unwrap_or(self.buf.len())
+                    };
                     self.kill = self.buf.drain(self.cur..end).collect();
                     self.edited();
                 }
@@ -1416,6 +1499,21 @@ impl<'a> Editor<'a> {
     }
 }
 
+fn tcsetattr_retry(fd: i32, action: i32, t: &libc::termios) {
+    while sys::tcsetattr(fd, action, t) != 0 && sys::errno() == libc::EINTR {}
+}
+
+struct RawModeGuard {
+    orig: libc::termios,
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        sys::write_fd(2, b"\x1b[?2004l");
+        tcsetattr_retry(0, sys::TCSADRAIN, &self.orig);
+    }
+}
+
 /// Read a line without the editor (stdin is not a terminal).
 pub fn read_plain(prompt: &str) -> Input {
     sys::write_fd(2, prompt.as_bytes());
@@ -1458,7 +1556,8 @@ pub fn read_line(
     raw.c_lflag &= !(sys::ECHO | sys::ICANON | sys::IEXTEN | sys::ISIG);
     raw.c_cc[sys::VMIN as usize] = 1;
     raw.c_cc[sys::VTIME as usize] = 0;
-    let _ = sys::tcsetattr(0, sys::TCSADRAIN, &raw);
+    tcsetattr_retry(0, sys::TCSADRAIN, &raw);
+    let _raw_guard = RawModeGuard { orig };
     let (head, last) = match prompt.rfind('\n') {
         Some(i) => (&prompt[..=i], &prompt[i + 1..]),
         None => ("", prompt.as_str()),
@@ -1509,10 +1608,7 @@ pub fn read_line(
         rcache: Some(rcache),
     };
     ed.refresh();
-    let r = ed.run();
-    sys::write_fd(2, b"\x1b[?2004l");
-    let _ = sys::tcsetattr(0, sys::TCSADRAIN, &orig);
-    r
+    ed.run()
 }
 
 #[cfg(test)]

@@ -120,8 +120,15 @@ pub fn parse_manifest(text: &str, fallback_name: &str) -> Result<PluginManifest,
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((section_raw, trailing)) = rest.split_once(']') else {
+                return Err(format!("plugin.toml:{}: unterminated section header", idx + 1));
+            };
+            let trailing = trailing.trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return Err(format!("plugin.toml:{}: unexpected trailing content after section header", idx + 1));
+            }
+            let section = section_raw.trim();
             in_plugin_section = section == "plugin";
             continue;
         }
@@ -176,27 +183,42 @@ pub fn parse_manifest(text: &str, fallback_name: &str) -> Result<PluginManifest,
     })
 }
 
-fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+fn parse_semver(s: &str) -> Option<(Vec<u64>, bool)> {
+    let trimmed = s.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (without_build, false),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = core
+        .split('.')
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        })
+        .collect();
+    Some((parts?, is_prerelease))
 }
 
 pub fn check_min_nash(current: &str, required: &str) -> Result<(), String> {
     if current.starts_with("dev") {
         return Ok(());
     }
-    let Some(req) = parse_semver(required) else {
+    let Some((req_parts, req_pre)) = parse_semver(required) else {
         return Err(format!("invalid min_nash version `{}`", required));
     };
-    let Some(cur) = parse_semver(current) else {
+    let Some((cur_parts, cur_pre)) = parse_semver(current) else {
         return Ok(());
     };
-    if cur < req {
+    let ord = crate::release::cmp_version_parts(&cur_parts, &req_parts)
+        .then_with(|| (!cur_pre).cmp(&!req_pre));
+    if ord == std::cmp::Ordering::Less {
         return Err(format!(
             "plugin requires nash >= {} (installed nash is {})",
             required, current
@@ -221,12 +243,7 @@ pub fn installed_nash_version() -> Option<String> {
 }
 
 fn user_home() -> String {
-    let (_, pw_home) = sys::current_user();
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or(pw_home)
-        .unwrap_or_else(|| "/".into())
+    sys::user_home().1
 }
 
 /// Resolve the plugins directory identically to `nash`:
@@ -265,29 +282,36 @@ fn fallback_name_from_path(path: &Path) -> String {
 }
 
 pub fn inspect_nap(path: &Path) -> Result<(ZipArchive, PluginManifest), String> {
+    let fallback = fallback_name_from_path(path);
+    inspect_nap_with_fallback(path, &fallback)
+}
+
+pub fn inspect_nap_with_fallback(
+    path: &Path,
+    fallback: &str,
+) -> Result<(ZipArchive, PluginManifest), String> {
     let mut arch = ZipArchive::from_file(path)?;
     arch.strip_single_root();
 
-    let fallback = fallback_name_from_path(path);
     let manifest_entry = arch.get("plugin.toml").or_else(|| arch.get("manifest.toml"));
     let mut manifest = match manifest_entry {
         Some(e) => {
             let text = std::str::from_utf8(&e.data)
                 .map_err(|_| "plugin.toml is not valid UTF-8".to_string())?;
-            parse_manifest(text, &fallback)?
+            parse_manifest(text, fallback)?
         }
         None => {
             if arch.get("init.nash").is_none() && arch.get("init.sh").is_none() {
                 return Err("not a valid .nap plugin (missing plugin.toml and init.nash)".into());
             }
-            if !is_valid_plugin_name(&fallback) {
+            if !is_valid_plugin_name(fallback) {
                 return Err(format!(
                     "missing plugin.toml and filename `{}` is not a valid plugin name",
                     fallback
                 ));
             }
             PluginManifest {
-                name: fallback,
+                name: fallback.to_string(),
                 version: "0.0.0".into(),
                 description: String::new(),
                 author: String::new(),
@@ -316,11 +340,11 @@ pub fn inspect_nap(path: &Path) -> Result<(ZipArchive, PluginManifest), String> 
 }
 
 fn resolve_target(spec: &str) -> Result<PathBuf, String> {
-    let p = Path::new(spec);
-    if p.is_file() {
-        return Ok(p.to_path_buf());
-    }
-    if spec.contains('/') || spec.ends_with(".nap") {
+    if spec.contains('/') || spec.ends_with(".nap") || spec.ends_with(".nap.disabled") || spec.ends_with(".zip") {
+        let p = Path::new(spec);
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
         return Err(format!("{}: No such file", spec));
     }
     if !is_valid_plugin_name(spec) {
@@ -441,15 +465,27 @@ pub fn pack_directory(
     if !src_dir.is_dir() {
         return Err(format!("{}: not a directory", src_dir.display()));
     }
-    let manifest_path = if src_dir.join("plugin.toml").is_file() {
+    let manifest_name;
+    let manifest_path = if src_dir.join("plugin.toml").symlink_metadata().is_ok() {
+        manifest_name = "plugin.toml";
         src_dir.join("plugin.toml")
-    } else if src_dir.join("manifest.toml").is_file() {
+    } else if src_dir.join("manifest.toml").symlink_metadata().is_ok() {
+        manifest_name = "manifest.toml";
         src_dir.join("manifest.toml")
     } else {
         return Err(format!("{}: missing plugin.toml", src_dir.display()));
     };
+    let manifest_meta = std::fs::symlink_metadata(&manifest_path)
+        .map_err(|e| format!("{}: {}", manifest_path.display(), e))?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Err(format!(
+            "{}: manifest must be a regular file (symlinks are not allowed)",
+            manifest_path.display()
+        ));
+    }
 
-    let fallback = src_dir
+    let canon_dir = src_dir.canonicalize().unwrap_or_else(|_| src_dir.to_path_buf());
+    let fallback = canon_dir
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("plugin");
@@ -463,6 +499,9 @@ pub fn pack_directory(
         return Err(format!("{}: directory has no files to pack", src_dir.display()));
     }
     let files = read_pack_files_parallel(specs)?;
+    if !files.iter().any(|(n, _, _)| n == manifest_name) {
+        return Err(format!("{}: missing {} in packed files", src_dir.display(), manifest_name));
+    }
 
     if manifest.entry.is_empty() {
         if files.iter().any(|(n, _, _)| n == "init.nash") {
@@ -803,7 +842,16 @@ fn cmd_install(args: &[String]) -> i32 {
     let mut local_files = Vec::new();
     let mut remote_specs = Vec::new();
     for t in targets {
-        if Path::new(&t).is_file() || t.contains('/') || t.ends_with(".nap") {
+        let is_pkg_at_ver = t
+            .split_once('@')
+            .map(|(before, _)| !before.contains('/') && !t.ends_with(".nap") && !t.ends_with(".nap.disabled") && !t.ends_with(".zip"))
+            .unwrap_or(false);
+        if !is_pkg_at_ver
+            && (t.contains('/')
+                || t.ends_with(".nap")
+                || t.ends_with(".nap.disabled")
+                || t.ends_with(".zip"))
+        {
             local_files.push(t);
         } else {
             match packages::parse_package_spec(&t) {
@@ -956,10 +1004,19 @@ fn cmd_info(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let status = if path.to_string_lossy().ends_with(".nap.disabled") {
-        "disabled"
-    } else if path.parent() == Some(plugins_dir().as_path()) {
-        "enabled"
+    let in_plugins_dir = match (
+        path.parent().and_then(|p| p.canonicalize().ok()),
+        plugins_dir().canonicalize().ok(),
+    ) {
+        (Some(p), Some(d)) => p == d,
+        _ => path.parent() == Some(plugins_dir().as_path()),
+    };
+    let status = if in_plugins_dir {
+        if path.to_string_lossy().ends_with(".nap.disabled") {
+            "disabled"
+        } else {
+            "enabled"
+        }
     } else {
         "not installed"
     };

@@ -273,12 +273,21 @@ pub fn random_u64() -> u64 {
 /// Exclusively create a new temporary file with an unpredictable name and
 /// explicit permissions (`O_CREAT | O_EXCL`), preventing symlink attacks.
 pub fn create_temp_file(dir: &str, prefix: &str, mode: u32) -> std::io::Result<(String, File)> {
-    let dir = dir.trim_end_matches('/');
-    let dir = if dir.is_empty() { "." } else { dir };
+    let is_root = !dir.is_empty() && dir.bytes().all(|b| b == b'/');
+    let dir = if is_root {
+        "/"
+    } else {
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() { "." } else { trimmed }
+    };
     let pid = getpid();
     for _ in 0..64 {
         let rand = random_u64();
-        let path = format!("{}/{}{}-{:016x}", dir, prefix, pid, rand);
+        let path = if dir == "/" {
+            format!("/{}{}-{:016x}", prefix, pid, rand)
+        } else {
+            format!("{}/{}{}-{:016x}", dir, prefix, pid, rand)
+        };
         match OpenOptions::new().write(true).create_new(true).mode(mode).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -310,23 +319,35 @@ pub fn write_atomic_private(path: &str, data: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn strftime(fmt: &str, t: i64) -> String {
+    if fmt.is_empty() {
+        return String::new();
+    }
     unsafe {
         #[allow(deprecated)]
         let tt = t as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&tt, &mut tm);
+        if libc::localtime_r(&tt, &mut tm).is_null() {
+            return String::new();
+        }
         let cfmt = match CString::new(fmt) {
             Ok(c) => c,
             Err(_) => return String::new(),
         };
-        let mut buf = vec![0u8; 256];
-        let n = libc::strftime(
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            cfmt.as_ptr(),
-            &tm,
-        );
-        String::from_utf8_lossy(&buf[..n]).into_owned()
+        let mut cap = (fmt.len() * 2).max(256);
+        while cap <= 65536 {
+            let mut buf = vec![0u8; cap];
+            let n = libc::strftime(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                cfmt.as_ptr(),
+                &tm,
+            );
+            if n > 0 {
+                return String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            cap *= 2;
+        }
+        String::new()
     }
 }
 
@@ -570,18 +591,18 @@ pub fn tcsetpgrp(fd: i32, pgid: i32) -> i32 {
     unsafe { libc::tcsetpgrp(fd, pgid) }
 }
 
-/// Wait for a child process and return its exit status, or None on error.
+/// Wait for a child process and return its exit status, or None on error/WNOHANG.
 pub fn waitpid_status(pid: i32, opts: i32) -> Option<i32> {
     let mut st: libc::c_int = 0;
     let r = unsafe { libc::waitpid(pid, &mut st, opts) };
-    if r < 0 { None } else { Some(st) }
+    if r <= 0 { None } else { Some(st) }
 }
 
 /// Wait for any child process and return (pid, status), or None on error/no child.
 pub fn waitpid_any(opts: i32) -> Option<(i32, i32)> {
     let mut st: libc::c_int = 0;
     let r = unsafe { libc::waitpid(-1, &mut st, opts) };
-    if r < 0 { None } else { Some((r, st)) }
+    if r <= 0 { None } else { Some((r, st)) }
 }
 
 /// Return the process ID of the calling process.
@@ -701,6 +722,7 @@ mod fast_spawn {
         reset_sigs_len: usize,
         pipe_r: i32,
         pipe_w: i32,
+        old_sigmask: libc::sigset_t,
         exec_errno: AtomicI32,
     }
 
@@ -712,7 +734,7 @@ mod fast_spawn {
             }
             if a.pipe_w >= 0 && a.pipe_w != 1 {
                 if libc::dup2(a.pipe_w, 1) < 0 {
-                    a.exec_errno.store(errno_val(), Ordering::Relaxed);
+                    a.exec_errno.store(errno_val(), Ordering::Release);
                     libc::_exit(127);
                 }
                 libc::close(a.pipe_w);
@@ -726,9 +748,10 @@ mod fast_spawn {
                     libc::sigaction(s, &sa, std::ptr::null_mut());
                 }
             }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &a.old_sigmask, std::ptr::null_mut());
             libc::execve(a.path, a.argv, a.envp);
             let e = errno_val();
-            a.exec_errno.store(e, Ordering::Relaxed);
+            a.exec_errno.store(e, Ordering::Release);
             libc::_exit(127);
         }
     }
@@ -745,6 +768,10 @@ mod fast_spawn {
         let stack_top = (stack.as_mut_ptr() as *mut u8)
             .add(std::mem::size_of::<CloneStack>()) as *mut libc::c_void;
         let (pipe_r, pipe_w) = stdout_pipe.unwrap_or((-1, -1));
+        let mut all_sigs: libc::sigset_t = std::mem::zeroed();
+        let mut old_sigmask: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all_sigs);
+        let masked = libc::pthread_sigmask(libc::SIG_BLOCK, &all_sigs, &mut old_sigmask) == 0;
         let mut args = CloneExecArgs {
             path,
             argv,
@@ -753,6 +780,7 @@ mod fast_spawn {
             reset_sigs_len: reset_sigs.len(),
             pipe_r,
             pipe_w,
+            old_sigmask,
             exec_errno: AtomicI32::new(0),
         };
         let pid = libc::clone(
@@ -761,10 +789,14 @@ mod fast_spawn {
             libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
             &mut args as *mut CloneExecArgs as *mut libc::c_void,
         );
-        if pid < 0 {
-            return Err(errno_val());
+        let clone_err = if pid < 0 { errno_val() } else { 0 };
+        if masked {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_sigmask, std::ptr::null_mut());
         }
-        let e = args.exec_errno.load(Ordering::Relaxed);
+        if pid < 0 {
+            return Err(clone_err);
+        }
+        let e = args.exec_errno.load(Ordering::Acquire);
         if e != 0 {
             let mut st: libc::c_int = 0;
             while libc::waitpid(pid, &mut st, 0) < 0 {

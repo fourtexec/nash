@@ -3,6 +3,7 @@
 //! Supports standard Stored (method 0) and Deflate (method 8, RFC 1951) entries,
 //! IEEE CRC-32 verification, path traversal rejection, and size limits.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Maximum number of entries allowed in a single `.nap` archive.
@@ -185,6 +186,9 @@ impl ZipArchive {
         let mut jobs: Vec<FileJob<'_>> = Vec::with_capacity(entry_count);
         let mut total_uncomp: usize = 0;
         let mut total_comp: usize = 0;
+        let mut seen_names: HashSet<String> = HashSet::with_capacity(entry_count);
+        let mut seen_files: HashSet<String> = HashSet::with_capacity(entry_count);
+        let mut seen_dirs: HashSet<String> = HashSet::new();
         let mut pos = cd_offset;
 
         for _ in 0..entry_count {
@@ -220,18 +224,25 @@ impl ZipArchive {
             let raw_name = std::str::from_utf8(&data[name_start..name_end])
                 .map_err(|_| "archive entry name is not valid UTF-8".to_string())?;
 
-            // Reject symlinks stored in Unix external attributes.
-            let unix_mode = if (version_made_by >> 8) == 3 {
+            // Reject symlinks and special files stored in Unix/Darwin external attributes.
+            let unix_mode = if matches!(version_made_by >> 8, 3 | 19) {
                 (ext_attr >> 16) & 0xFFFF
             } else {
                 0
             };
-            if (unix_mode & 0o170000) == 0o120000 {
+            let file_type = unix_mode & 0o170000;
+            if file_type == 0o120000 {
                 return Err(format!("archive entry `{}` is a symlink (not allowed)", raw_name));
+            }
+            if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+                return Err(format!(
+                    "archive entry `{}` has unsupported special file type",
+                    raw_name
+                ));
             }
 
             let (clean_name, mut is_dir) = sanitize_entry_name(raw_name)?;
-            if (unix_mode & 0o170000) == 0o040000 {
+            if file_type == 0o040000 {
                 is_dir = true;
             }
             pos = next_pos;
@@ -239,7 +250,22 @@ impl ZipArchive {
             if clean_name.is_empty() {
                 continue;
             }
+            if !seen_names.insert(clean_name.clone()) {
+                return Err(format!("duplicate archive entry `{}`", clean_name));
+            }
+            let mut prefix = clean_name.as_str();
+            while let Some((parent, _)) = prefix.rsplit_once('/') {
+                if seen_files.contains(parent) {
+                    return Err(format!(
+                        "archive path collision between file `{}` and `{}`",
+                        parent, clean_name
+                    ));
+                }
+                seen_dirs.insert(parent.to_string());
+                prefix = parent;
+            }
             if is_dir {
+                seen_dirs.insert(clean_name.clone());
                 slots.push(Some(ZipEntry {
                     name: clean_name,
                     data: Vec::new(),
@@ -248,6 +274,13 @@ impl ZipArchive {
                 }));
                 continue;
             }
+            if seen_dirs.contains(&clean_name) {
+                return Err(format!(
+                    "archive path collision between directory and file `{}`",
+                    clean_name
+                ));
+            }
+            seen_files.insert(clean_name.clone());
 
             if uncomp_size > MAX_ENTRY_SIZE {
                 return Err(format!("archive entry `{}` exceeds maximum size ({} bytes)", clean_name, MAX_ENTRY_SIZE));
@@ -260,7 +293,9 @@ impl ZipArchive {
             }
 
             // Read local file header to locate compressed payload.
-            if lfh_offset + 30 > data.len() || &data[lfh_offset..lfh_offset + 4] != b"PK\x03\x04" {
+            if lfh_offset.checked_add(30).map_or(true, |end| end > data.len())
+                || &data[lfh_offset..lfh_offset + 4] != b"PK\x03\x04"
+            {
                 return Err(format!("invalid local header for `{}`", clean_name));
             }
             let lfh_name_len = read_u16(data, lfh_offset + 26)? as usize;
@@ -394,7 +429,7 @@ impl ZipArchive {
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-        if meta.len() as usize > MAX_TOTAL_SIZE {
+        if meta.len() > MAX_TOTAL_SIZE as u64 {
             return Err(format!("{}: archive exceeds maximum allowed size", path.display()));
         }
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -425,6 +460,13 @@ impl ZipArchive {
         }
         let Some(p) = prefix else { return };
         let with_slash = format!("{}/", p);
+        if self
+            .entries
+            .iter()
+            .any(|e| e.name != p && !e.name.starts_with(&with_slash))
+        {
+            return;
+        }
         let mut next = Vec::with_capacity(self.entries.len());
         for mut e in std::mem::take(&mut self.entries) {
             if e.name == p && e.is_dir {
@@ -714,7 +756,7 @@ fn read_dynamic_tables(r: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), 
     let hlit = r.read_bits(5)? as usize + 257;
     let hdist = r.read_bits(5)? as usize + 1;
     let hclen = r.read_bits(4)? as usize + 4;
-    if hlit > 286 || hdist > 30 {
+    if hlit > 286 || hdist > 32 {
         return Err("invalid dynamic huffman header".into());
     }
     let mut clen = [0u8; 19];

@@ -99,11 +99,14 @@ fn history_expand(sh: &Shell, line: &str) -> Option<String> {
     let mut out = String::new();
     let mut changed = false;
     let mut in_sq = false;
+    let mut in_dq = false;
     let mut i = 0;
     while i < cs.len() {
         let c = cs[i];
-        if c == '\'' {
+        if c == '\'' && !in_dq {
             in_sq = !in_sq;
+        } else if c == '"' && !in_sq {
+            in_dq = !in_dq;
         } else if c == '\\' && !in_sq && i + 1 < cs.len() {
             out.push(c);
             out.push(cs[i + 1]);
@@ -130,6 +133,17 @@ fn history_expand(sh: &Shell, line: &str) -> Option<String> {
         Some(out)
     } else {
         None
+    }
+}
+
+fn source_login_profiles(sh: &mut Shell) {
+    let home = sh.home();
+    for f in ["/etc/profile".to_string(), format!("{}/.profile", home)] {
+        if std::path::Path::new(&f).is_file() {
+            if let Err(Flow::Exit(s)) = sh.source_file(&f, &[]) {
+                std::process::exit(s);
+            }
+        }
     }
 }
 
@@ -272,11 +286,7 @@ fn setup_interactive(sh: &mut Shell, norc: bool, no_plugins: bool, login: bool, 
     colors::setup(sh);
     let home = sh.home();
     if login {
-        for f in ["/etc/profile".to_string(), format!("{}/.profile", home)] {
-            if std::path::Path::new(&f).is_file() {
-                let _ = sh.source_file(&f, &[]);
-            }
-        }
+        source_login_profiles(sh);
     }
     if !norc {
         let rc = format!("{}/.nashrc", home);
@@ -334,18 +344,23 @@ fn main() {
             "--norc" => norc = true,
             "--no-plugins" => no_plugins = true,
             "--login" => login = true,
-            "--" => {
+            "--" | "-" => {
                 i += 1;
                 break;
             }
-            _ if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 && !a.starts_with("--") => {
+            _ if a.starts_with("--") => {
+                sherr!("{}: invalid option\n{}", a, USAGE);
+                std::process::exit(2);
+            }
+            _ if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 => {
                 let on = a.starts_with('-');
+                let sign = if on { '-' } else { '+' };
                 for c in a[1..].chars() {
                     match c {
-                        'c' => want_command = true,
-                        'i' => force_interactive = true,
-                        'l' => login = true,
-                        's' => from_stdin = true,
+                        'c' if on => want_command = true,
+                        'i' if on => force_interactive = true,
+                        'l' if on => login = true,
+                        's' if on => from_stdin = true,
                         'e' => sh.opts.errexit = on,
                         'u' => sh.opts.nounset = on,
                         'x' => sh.opts.xtrace = on,
@@ -364,7 +379,7 @@ fn main() {
                             }
                         }
                         _ => {
-                            sherr!("-{}: invalid option\n{}", c, USAGE);
+                            sherr!("{}{}: invalid option\n{}", sign, c, USAGE);
                             std::process::exit(2);
                         }
                     }
@@ -373,9 +388,6 @@ fn main() {
             _ => break,
         }
         i += 1;
-        if want_command {
-            break;
-        }
     }
     if want_command {
         match args.get(i) {
@@ -399,6 +411,8 @@ fn main() {
         sh.pos_params = rest.iter().skip(1).cloned().collect();
         if force_interactive {
             setup_interactive(&mut sh, norc, no_plugins, login, false);
+        } else if login {
+            source_login_profiles(&mut sh);
         }
         let r = sh.run_source(&cmd, "nash");
         finish(&mut sh, r);
@@ -407,6 +421,9 @@ fn main() {
         sh.arg0 = file.clone();
         sh.script_name = file.clone();
         sh.pos_params = rest[1..].to_vec();
+        if login {
+            source_login_profiles(&mut sh);
+        }
         let src = match std::fs::read(file) {
             Ok(b) => String::from_utf8_lossy(&b).into_owned(),
             Err(e) => {
@@ -422,6 +439,9 @@ fn main() {
         setup_interactive(&mut sh, norc, no_plugins, login, true);
         let r = interactive_loop(&mut sh);
         finish(&mut sh, r);
+    }
+    if login {
+        source_login_profiles(&mut sh);
     }
     let src = String::from_utf8_lossy(&sys::read_all(0)).into_owned();
     let r = sh.run_source(&src, "nash");

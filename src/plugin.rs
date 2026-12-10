@@ -91,14 +91,65 @@ pub fn parse_manifest(text: &str, fallback_name: &str) -> Result<PluginManifest,
     let mut entry = String::new();
     let mut min_nash: Option<String> = None;
     let mut in_plugin_section = true;
+    let mut skip_multiline_quote: Option<&str> = None;
+    let mut skip_bracket_depth: usize = 0;
 
     for (idx, raw_line) in text.lines().enumerate() {
+        if let Some(delim) = skip_multiline_quote {
+            if raw_line.contains(delim) {
+                skip_multiline_quote = None;
+            }
+            continue;
+        }
+        if skip_bracket_depth > 0 {
+            let mut in_dq = false;
+            let mut in_sq = false;
+            let mut esc = false;
+            for b in raw_line.bytes() {
+                if in_dq {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_dq = false;
+                    }
+                    continue;
+                }
+                if in_sq {
+                    if b == b'\'' {
+                        in_sq = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_dq = true,
+                    b'\'' => in_sq = true,
+                    b'#' => break,
+                    b'[' => skip_bracket_depth += 1,
+                    b']' => skip_bracket_depth = skip_bracket_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((section_raw, trailing)) = rest.split_once(']') else {
+                return Err(format!("plugin.toml:{}: unterminated section header", idx + 1));
+            };
+            let trailing = trailing.trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return Err(format!(
+                    "plugin.toml:{}: unexpected trailing content after section header",
+                    idx + 1
+                ));
+            }
+            let section = section_raw.trim();
             in_plugin_section = section == "plugin";
             continue;
         }
@@ -109,12 +160,84 @@ pub fn parse_manifest(text: &str, fallback_name: &str) -> Result<PluginManifest,
             return Err(format!("plugin.toml:{}: expected `key = value`", idx + 1));
         };
         let key = k.trim();
+        let v_trim = v.trim();
+        let known = matches!(key, "name" | "version" | "entry" | "main" | "min_nash");
+        if !known {
+            if let Some(rest) = v_trim.strip_prefix("\"\"\"") {
+                if !rest.contains("\"\"\"") {
+                    skip_multiline_quote = Some("\"\"\"");
+                }
+                continue;
+            }
+            if let Some(rest) = v_trim.strip_prefix("'''") {
+                if !rest.contains("'''") {
+                    skip_multiline_quote = Some("'''");
+                }
+                continue;
+            }
+            if v_trim.starts_with('[') {
+                let mut depth = 0usize;
+                let mut in_dq = false;
+                let mut in_sq = false;
+                let mut esc = false;
+                for b in v_trim.bytes() {
+                    if in_dq {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_dq = false;
+                        }
+                        continue;
+                    }
+                    if in_sq {
+                        if b == b'\'' {
+                            in_sq = false;
+                        }
+                        continue;
+                    }
+                    match b {
+                        b'"' => in_dq = true,
+                        b'\'' => in_sq = true,
+                        b'#' => break,
+                        b'[' => depth += 1,
+                        b']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                skip_bracket_depth = depth;
+                continue;
+            }
+        }
         let val = unquote_toml_value(v).map_err(|e| format!("plugin.toml:{}: {}", idx + 1, e))?;
         match key {
             "name" => name = Some(val),
-            "version" => version = val,
-            "entry" | "main" => entry = val,
+            "version" => {
+                if has_ctrl_or_tab(&val) {
+                    return Err(format!(
+                        "plugin.toml:{}: version contains invalid control characters",
+                        idx + 1
+                    ));
+                }
+                version = val;
+            }
+            "entry" | "main" => {
+                if has_ctrl_or_tab(&val) {
+                    return Err(format!(
+                        "plugin.toml:{}: entry contains invalid control characters",
+                        idx + 1
+                    ));
+                }
+                entry = val;
+            }
             "min_nash" => {
+                if has_ctrl_or_tab(&val) {
+                    return Err(format!(
+                        "plugin.toml:{}: min_nash contains invalid control characters",
+                        idx + 1
+                    ));
+                }
                 if !val.is_empty() {
                     min_nash = Some(val);
                 }
@@ -149,27 +272,54 @@ pub fn parse_manifest(text: &str, fallback_name: &str) -> Result<PluginManifest,
     })
 }
 
-fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
-    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+fn parse_semver(s: &str) -> Option<(Vec<u64>, bool)> {
+    let trimmed = s.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (without_build, false),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let parts: Option<Vec<u64>> = core
+        .split('.')
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        })
+        .collect();
+    Some((parts?, is_prerelease))
+}
+
+fn cmp_version_parts(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        match x.cmp(&y) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 pub fn check_min_nash(current: &str, required: &str) -> Result<(), String> {
     if current.starts_with("dev") {
         return Ok(());
     }
-    let Some(req) = parse_semver(required) else {
+    let Some((req_parts, req_pre)) = parse_semver(required) else {
         return Err(format!("invalid min_nash version `{}`", required));
     };
-    let Some(cur) = parse_semver(current) else {
+    let Some((cur_parts, cur_pre)) = parse_semver(current) else {
         return Ok(());
     };
-    if cur < req {
+    let ord = cmp_version_parts(&cur_parts, &req_parts).then_with(|| (!cur_pre).cmp(&!req_pre));
+    if ord == std::cmp::Ordering::Less {
         return Err(format!(
             "plugin requires nash >= {} (running {})",
             required, current
@@ -426,7 +576,7 @@ fn try_read_warm_cache(
     let version = cols.next()?.to_string();
     let entry = cols.next()?.to_string();
     let min_raw = cols.next().unwrap_or("");
-    if name != stem || !is_valid_plugin_name(&name) || entry.is_empty() {
+    if !is_valid_plugin_name(&name) || entry.is_empty() {
         return None;
     }
     let (clean_entry, is_dir) = zip::sanitize_entry_name(&entry).ok()?;
@@ -454,41 +604,115 @@ fn try_read_warm_cache(
     ))
 }
 
+fn remove_path_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn extract_archive(arch: &ZipArchive, dest: &Path, stamp_body: &str) -> Result<(), String> {
-    if dest.exists() {
-        std::fs::remove_dir_all(dest)
-            .map_err(|e| format!("failed to clear plugin cache {}: {}", dest.display(), e))?;
-    }
-    std::fs::create_dir_all(dest)
-        .map_err(|e| format!("failed to create plugin cache {}: {}", dest.display(), e))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("invalid plugin cache path {}", dest.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create plugin cache root {}: {}", parent.display(), e))?;
 
-    for entry in &arch.entries {
-        let target = dest.join(&entry.name);
-        if !target.starts_with(dest) {
-            return Err(format!("unsafe archive path `{}`", entry.name));
+    let base = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plugin");
+    let pid = crate::sys::getpid();
+    let staging = parent.join(format!(
+        ".staging-{}-{}-{:016x}",
+        base,
+        pid,
+        crate::sys::random_u64()
+    ));
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("failed to create plugin staging dir {}: {}", staging.display(), e))?;
+
+    let populate = || -> Result<(), String> {
+        for entry in &arch.entries {
+            let target = staging.join(&entry.name);
+            if !target.starts_with(&staging) {
+                return Err(format!("unsafe archive path `{}`", entry.name));
+            }
+            if entry.is_dir {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("failed to create {}: {}", target.display(), e))?;
+                continue;
+            }
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)
+                    .map_err(|e| format!("failed to create {}: {}", p.display(), e))?;
+            }
+            std::fs::write(&target, &entry.data)
+                .map_err(|e| format!("failed to extract {}: {}", entry.name, e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm));
+            }
         }
-        if entry.is_dir {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("failed to create {}: {}", target.display(), e))?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-        }
-        std::fs::write(&target, &entry.data)
-            .map_err(|e| format!("failed to extract {}: {}", entry.name, e))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perm = if entry.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm));
+        std::fs::write(staging.join(".nap_stamp"), stamp_body.as_bytes())
+            .map_err(|e| format!("failed to write plugin cache stamp: {}", e))?;
+        Ok(())
+    };
+
+    if let Err(e) = populate() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    // Atomically swap staging into dest, moving any existing dest (including broken symlinks) aside first.
+    let mut old_aside: Option<PathBuf> = None;
+    if std::fs::symlink_metadata(dest).is_ok() {
+        let aside = parent.join(format!(
+            ".old-{}-{}-{:016x}",
+            base,
+            pid,
+            crate::sys::random_u64()
+        ));
+        if std::fs::rename(dest, &aside).is_ok() {
+            old_aside = Some(aside);
+        } else {
+            let _ = remove_path_any(dest);
         }
     }
 
-    std::fs::write(dest.join(".nap_stamp"), stamp_body.as_bytes())
-        .map_err(|e| format!("failed to write plugin cache stamp: {}", e))?;
-    Ok(())
+    match std::fs::rename(&staging, dest) {
+        Ok(()) => {
+            if let Some(aside) = old_aside {
+                let _ = remove_path_any(&aside);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // If another concurrent nash process already moved a complete cache into `dest`,
+            // accept it and clean up our staging directory.
+            if dest.join(".nap_stamp").is_file() {
+                let _ = std::fs::remove_dir_all(&staging);
+                if let Some(aside) = old_aside {
+                    let _ = remove_path_any(&aside);
+                }
+                Ok(())
+            } else {
+                let _ = std::fs::remove_dir_all(&staging);
+                if let Some(aside) = old_aside {
+                    let _ = std::fs::rename(&aside, dest);
+                }
+                Err(format!(
+                    "failed to install plugin cache {}: {}",
+                    dest.display(),
+                    e
+                ))
+            }
+        }
+    }
 }
 
 struct PreparedPlugin {
@@ -531,7 +755,12 @@ fn prepare_plugin_cold(
         check_min_nash(current_ver, req)?;
     }
 
-    let runtime_dir = cache_root.join(&manifest.name);
+    let cache_key = if is_valid_plugin_name(stem) {
+        stem
+    } else {
+        manifest.name.as_str()
+    };
+    let runtime_dir = cache_root.join(cache_key);
     let stamp_file = runtime_dir.join(".nap_stamp");
     let entry_path = runtime_dir.join(&manifest.entry);
     let stamp_body = format_stamp_file(&stamp, &manifest);

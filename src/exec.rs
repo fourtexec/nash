@@ -187,6 +187,7 @@ impl Shell {
                 if n > 1 {
                     Err(Flow::Break(n - 1))
                 } else {
+                    *status = 0;
                     Ok(true)
                 }
             }
@@ -194,10 +195,20 @@ impl Shell {
                 if n > 1 {
                     Err(Flow::Continue(n - 1))
                 } else {
+                    *status = 0;
                     Ok(false)
                 }
             }
             Err(e) => Err(e),
+        }
+    }
+
+    fn drain_procsubst(&mut self, mark: usize) {
+        if self.procsubst_fds.len() > mark {
+            for fd in self.procsubst_fds.split_off(mark) {
+                sys::close(fd);
+            }
+            self.reap();
         }
     }
 
@@ -255,12 +266,15 @@ impl Shell {
                 if *negate {
                     self.cond_depth += 1;
                 }
-                let r = if cmds.is_empty() {
-                    Ok(0)
+                let (r, already_after) = if cmds.is_empty() {
+                    (Ok(0), false)
                 } else if cmds.len() == 1 {
-                    self.run(&cmds[0])
+                    (self.run(&cmds[0]), true)
                 } else {
-                    self.run_pipeline(cmds)
+                    match self.run_pipeline(cmds) {
+                        Ok((s, done)) => (Ok(s), done),
+                        Err(e) => (Err(e), false),
+                    }
                 };
                 if *negate {
                     self.cond_depth -= 1;
@@ -272,9 +286,10 @@ impl Shell {
                 let s = r?;
                 if *negate {
                     Ok((s == 0) as i32)
-                } else if cmds.len() > 1 {
+                } else if cmds.len() > 1 && !already_after {
                     self.after(s)
                 } else {
+                    self.last_status = s;
                     Ok(s)
                 }
             }
@@ -312,7 +327,15 @@ impl Shell {
                             if n > 1 {
                                 return Err(Flow::Break(n - 1));
                             }
+                            status = 0;
                             break;
+                        }
+                        Err(Flow::Continue(n)) => {
+                            if n > 1 {
+                                return Err(Flow::Continue(n - 1));
+                            }
+                            status = 0;
+                            continue;
                         }
                         Err(e) => return Err(e),
                     };
@@ -326,21 +349,26 @@ impl Shell {
                 Ok(status)
             }
             Cmd::For { var, words, body } => {
-                let items = match words {
-                    Some(ws) => self.expand_words(ws)?,
-                    None => self.pos_params.clone(),
-                };
-                let mut status = 0;
-                for it in items {
-                    self.check_signals()?;
-                    if let Err(e) = self.set_str(var, it) {
-                        return self.fail(e);
+                let mark = self.procsubst_fds.len();
+                let res = (|| -> R {
+                    let items = match words {
+                        Some(ws) => self.expand_words(ws)?,
+                        None => self.pos_params.clone(),
+                    };
+                    let mut status = 0;
+                    for it in items {
+                        self.check_signals()?;
+                        if let Err(e) = self.set_str(var, it) {
+                            return self.fail(e);
+                        }
+                        if self.loop_iter(body, &mut status)? {
+                            break;
+                        }
                     }
-                    if self.loop_iter(body, &mut status)? {
-                        break;
-                    }
-                }
-                Ok(status)
+                    Ok(status)
+                })();
+                self.drain_procsubst(mark);
+                res
             }
             Cmd::CFor { init, cond, step, body, jit } => {
                 if let Some(compiled) = jit.get_or_compile(|| crate::jit::CompiledLoop::compile_cfor(init, cond, step, body)) {
@@ -367,37 +395,45 @@ impl Shell {
                 Ok(status)
             }
             Cmd::Case { word, arms } => {
-                let s = self.expand_word_str(word)?;
-                let mut status = 0;
-                let mut fall = false;
-                for (pats, body, term) in arms {
-                    let mut hit = fall;
-                    if !hit {
-                        for p in pats {
-                            let pat = self.expand_pattern(p)?;
-                            if crate::glob::matches(&pat, &s) {
-                                hit = true;
-                                break;
+                let mark = self.procsubst_fds.len();
+                let res = (|| -> R {
+                    let s = self.expand_word_str(word)?;
+                    let mut status = 0;
+                    let mut fall = false;
+                    for (pats, body, term) in arms {
+                        let mut hit = fall;
+                        if !hit {
+                            for p in pats {
+                                let pat = self.expand_pattern(p)?;
+                                if crate::glob::matches(&pat, &s) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if hit {
+                            status = self.run(body)?;
+                            match term {
+                                CaseTerm::Break => break,
+                                CaseTerm::Fall => fall = true,
+                                CaseTerm::Cont => fall = false,
                             }
                         }
                     }
-                    if hit {
-                        status = self.run(body)?;
-                        match term {
-                            CaseTerm::Break => break,
-                            CaseTerm::Fall => fall = true,
-                            CaseTerm::Cont => fall = false,
-                        }
-                    }
-                }
-                Ok(status)
+                    Ok(status)
+                })();
+                self.drain_procsubst(mark);
+                res
             }
             Cmd::FuncDef(f) => {
                 self.define_func(f.name.clone(), f.clone());
                 Ok(0)
             }
             Cmd::Cond(e) => {
-                let b = self.eval_cond(e)?;
+                let mark = self.procsubst_fds.len();
+                let res = self.eval_cond(e);
+                self.drain_procsubst(mark);
+                let b = res?;
                 self.after(!b as i32)
             }
             Cmd::Arith(ca) => {
@@ -423,14 +459,19 @@ impl Shell {
                 }
             }
             Cmd::Redirected(inner, redirs) => {
-                let mut saved = Vec::new();
-                let ok = self.apply_redirs(redirs, Some(&mut saved));
+                let mark = self.procsubst_fds.len();
+                let ok = self.apply_redirs_scoped(redirs);
                 let r = match ok {
                     Ok(true) => self.run(inner),
-                    Ok(false) => Ok(1),
+                    Ok(false) => {
+                        self.pop_redirs();
+                        self.drain_procsubst(mark);
+                        return self.after(1);
+                    }
                     Err(e) => Err(e),
                 };
-                self.restore_redirs(saved);
+                self.pop_redirs();
+                self.drain_procsubst(mark);
                 r
             }
         }
@@ -449,6 +490,8 @@ impl Shell {
 
     /// Prepare a freshly forked child process.
     pub fn child_setup(&mut self, jc: bool, pgid: i32, fg: bool) {
+        self.async_rt.reset_after_fork();
+        self.saved_redirs_stack.clear();
         let was_interactive = self.interactive;
         self.is_child = true;
         if jc {
@@ -673,7 +716,7 @@ impl Shell {
                 sys::ignore_signal(libc::SIGINT);
                 sys::ignore_signal(libc::SIGQUIT);
                 let fd = sys::open("/dev/null", libc::O_RDONLY, 0);
-                if fd >= 0 {
+                if fd >= 0 && fd != 0 {
                     sys::dup2(fd, 0);
                     sys::close(fd);
                 }
@@ -705,11 +748,12 @@ impl Shell {
         }
     }
 
-    fn run_pipeline(&mut self, cmds: &[Cmd]) -> R {
+    fn run_pipeline(&mut self, cmds: &[Cmd]) -> Result<(i32, bool), Flow> {
         let n = cmds.len();
         let lastpipe = !self.is_child && self.can_lastpipe(&cmds[n - 1]);
         let jc = self.job_control && !lastpipe;
         let text = self.cur_text.clone();
+        let saved_stdin = if lastpipe { sys::save_fd(0) } else { -1 };
         let mut pgid = 0;
         let mut pids = Vec::new();
         let mut prev_r = -1;
@@ -721,26 +765,61 @@ impl Shell {
             let (r, w) = if !last {
                 match sys::pipe() {
                     Some(p) => p,
-                    None => return self.fail(format!("pipe: {}", sys::last_error())),
+                    None => {
+                        if prev_r >= 0 {
+                            sys::close(prev_r);
+                        }
+                        if saved_stdin >= 0 {
+                            sys::close(saved_stdin);
+                        }
+                        return self.fail(format!("pipe: {}", sys::last_error()));
+                    }
                 }
             } else {
                 (-1, -1)
             };
-            let pid = self.fork()?;
+            let pid = match self.fork() {
+                Ok(p) => p,
+                Err(e) => {
+                    if prev_r >= 0 {
+                        sys::close(prev_r);
+                    }
+                    if r >= 0 {
+                        sys::close(r);
+                    }
+                    if w >= 0 {
+                        sys::close(w);
+                    }
+                    if saved_stdin >= 0 {
+                        sys::close(saved_stdin);
+                    }
+                    return Err(e);
+                }
+            };
             if pid == 0 {
                 let was_interactive = self.interactive;
                 self.child_setup(jc, pgid, true);
+                if saved_stdin >= 0 {
+                    sys::close(saved_stdin);
+                }
                 if lastpipe && was_interactive {
                     sys::ignore_signal(libc::SIGTSTP);
                 }
-                if prev_r >= 0 {
+                if prev_r >= 0 && prev_r != 0 {
                     sys::dup2(prev_r, 0);
                     sys::close(prev_r);
                 }
                 if w >= 0 {
-                    sys::dup2(w, 1);
-                    sys::close(w);
-                    sys::close(r);
+                    if r != 1 {
+                        sys::close(r);
+                    }
+                    if w != 1 {
+                        sys::dup2(w, 1);
+                        sys::close(w);
+                    }
+                    if r == 1 {
+                        // `r` was overwritten by dup2(w, 1) above; nothing else to close.
+                    }
                 }
                 let s = self.run_child(c);
                 self.exit_child(s);
@@ -765,12 +844,17 @@ impl Shell {
         let mut sts;
         let mut flow = None;
         if lastpipe {
-            let saved = sys::save_fd(0);
-            sys::dup2(prev_r, 0);
-            sys::close(prev_r);
+            if prev_r >= 0 && prev_r != 0 {
+                sys::dup2(prev_r, 0);
+                sys::close(prev_r);
+            }
             let r = self.run(&cmds[n - 1]);
-            sys::dup2(saved, 0);
-            sys::close(saved);
+            if saved_stdin >= 0 {
+                sys::dup2(saved_stdin, 0);
+                sys::close(saved_stdin);
+            } else {
+                sys::close(0);
+            }
             sts = self.wait_job(0, pids, &text)?;
             match r {
                 Ok(s) => sts.push(s),
@@ -786,29 +870,38 @@ impl Shell {
         if let Some(e) = flow {
             return Err(e);
         }
-        let mut status = *sts.last().unwrap();
+        let last_st = *sts.last().unwrap();
+        let mut status = last_st;
         if self.opts.pipefail {
             if let Some(s) = sts.iter().rev().find(|s| **s != 0) {
                 status = *s;
             }
         }
-        Ok(status)
+        let already_after = lastpipe && !(status != 0 && last_st == 0);
+        Ok((status, already_after))
     }
 
     pub fn cmd_subst(&mut self, cmd: &Cmd) -> Result<String, Flow> {
         let simple = unwrap_simple_cmd(cmd);
         // $(< file)
         if let Some(sc) = simple {
-            if sc.words.is_empty() && sc.assigns.is_empty() && sc.redirs.len() == 1 && matches!(sc.redirs[0].kind, RedirKind::In) {
+            if sc.words.is_empty()
+                && sc.assigns.is_empty()
+                && sc.redirs.len() == 1
+                && matches!(sc.redirs[0].kind, RedirKind::In)
+                && matches!(sc.redirs[0].fd, None | Some(0))
+            {
                 let path = self.expand_word_str(&sc.redirs[0].target)?;
                 return match std::fs::read(&path) {
                     Ok(b) => {
                         self.last_subst = Some(0);
+                        self.last_status = 0;
                         Ok(String::from_utf8_lossy(&b).trim_end_matches('\n').replace('\0', ""))
                     }
                     Err(e) => {
                         sherr!("{}: {}", path, sys::strerror(e.raw_os_error().unwrap_or(0)));
                         self.last_subst = Some(1);
+                        self.last_status = 1;
                         Ok(String::new())
                     }
                 };
@@ -826,12 +919,23 @@ impl Shell {
             Some(p) => p,
             None => return self.fail(format!("pipe: {}", sys::last_error())),
         };
-        let pid = self.fork()?;
+        let pid = match self.fork() {
+            Ok(p) => p,
+            Err(e) => {
+                sys::close(r);
+                sys::close(w);
+                return Err(e);
+            }
+        };
         if pid == 0 {
             self.child_setup(false, 0, false);
-            sys::close(r);
-            sys::dup2(w, 1);
-            sys::close(w);
+            if r != 1 {
+                sys::close(r);
+            }
+            if w != 1 {
+                sys::dup2(w, 1);
+                sys::close(w);
+            }
             let s = self.run_child(cmd);
             self.exit_child(s);
         }
@@ -982,6 +1086,9 @@ impl Shell {
             return None;
         }
         let name = sc.words.first().and_then(word_literal_str)?;
+        if name.contains(['{', '*', '?', '[']) || name.contains("@(") || name.contains("+(") || name.contains("!(") {
+            return None;
+        }
         if self.funcs.contains_key(name) || crate::builtins::is_builtin(name) {
             return None;
         }
@@ -1012,6 +1119,9 @@ impl Shell {
         }
         self.lineno = saved_lineno;
         if argv.is_empty() {
+            return None;
+        }
+        if self.funcs.contains_key(&argv[0]) || crate::builtins::is_builtin(&argv[0]) {
             return None;
         }
         let path = if argv[0].contains('/') {
@@ -1078,17 +1188,32 @@ impl Shell {
             Some(p) => p,
             None => return self.fail(format!("pipe: {}", sys::last_error())),
         };
-        let pid = self.fork()?;
+        let pid = match self.fork() {
+            Ok(p) => p,
+            Err(e) => {
+                sys::close(r);
+                sys::close(w);
+                return Err(e);
+            }
+        };
         if pid == 0 {
             self.child_setup(false, 0, false);
             if input {
-                sys::close(r);
-                sys::dup2(w, 1);
-                sys::close(w);
+                if r != 1 {
+                    sys::close(r);
+                }
+                if w != 1 {
+                    sys::dup2(w, 1);
+                    sys::close(w);
+                }
             } else {
-                sys::close(w);
-                sys::dup2(r, 0);
-                sys::close(r);
+                if w != 0 {
+                    sys::close(w);
+                }
+                if r != 0 {
+                    sys::dup2(r, 0);
+                    sys::close(r);
+                }
             }
             let s = self.run_child(cmd);
             self.exit_child(s);
@@ -1132,13 +1257,42 @@ impl Shell {
         -1
     }
 
-    /// Apply redirections. Ok(false) means a redirection failed (already reported).
-    pub fn apply_redirs(&mut self, redirs: &[Redir], mut saved: Option<&mut Vec<(i32, i32)>>) -> Result<bool, Flow> {
-        let mut save = |fd: i32| {
-            if let Some(v) = saved.as_mut() {
-                v.push((fd, sys::save_fd(fd)));
+    fn relocate_saved_fd(&mut self, target_fd: i32) {
+        if target_fd < 0 {
+            return;
+        }
+        for frame in &mut self.saved_redirs_stack {
+            for &mut (_, ref mut saved_fd) in frame.iter_mut() {
+                if *saved_fd == target_fd {
+                    let moved = sys::save_fd(target_fd);
+                    if moved >= 0 {
+                        sys::close(target_fd);
+                        *saved_fd = moved;
+                    }
+                }
             }
-        };
+        }
+    }
+
+    fn save_redir_fd(&mut self, fd: i32, save_frame: bool) {
+        self.relocate_saved_fd(fd);
+        if save_frame {
+            let s = sys::save_fd(fd);
+            if let Some(frame) = self.saved_redirs_stack.last_mut() {
+                frame.push((fd, s));
+            } else if s >= 0 {
+                sys::close(s);
+            }
+        }
+    }
+
+    pub fn apply_redirs_scoped(&mut self, redirs: &[Redir]) -> Result<bool, Flow> {
+        self.saved_redirs_stack.push(Vec::new());
+        self.apply_redirs(redirs, true)
+    }
+
+    /// Apply redirections. Ok(false) means a redirection failed (already reported).
+    pub fn apply_redirs(&mut self, redirs: &[Redir], save_frame: bool) -> Result<bool, Flow> {
         for r in redirs {
             let default_fd = match r.kind {
                 RedirKind::In | RedirKind::DupIn | RedirKind::HereStr | RedirKind::HereDoc(_) | RedirKind::RW => 0,
@@ -1160,23 +1314,32 @@ impl Shell {
                 RedirKind::DupIn | RedirKind::DupOut => {
                     let t = self.expand_word_str(&r.target)?;
                     if t == "-" {
-                        save(fd);
+                        self.save_redir_fd(fd, save_frame);
                         sys::close(fd);
                         continue;
                     }
-                    if let Ok(n) = t.trim_end_matches('-').parse::<i32>() {
-                        if sys::fcntl_getfd(n) < 0 {
-                            sherr!("{}: Bad file descriptor", n);
-                            return Ok(false);
+                    let (digits, move_fd) = match t.strip_suffix('-') {
+                        Some(d) => (d, true),
+                        None => (t.as_str(), false),
+                    };
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(n) = digits.parse::<i32>() {
+                            if sys::fcntl_getfd(n) < 0 {
+                                sherr!("{}: Bad file descriptor", n);
+                                return Ok(false);
+                            }
+                            self.save_redir_fd(fd, save_frame);
+                            if move_fd && n != fd {
+                                self.save_redir_fd(n, save_frame);
+                            }
+                            if n != fd {
+                                sys::dup2(n, fd);
+                            }
+                            if move_fd {
+                                sys::close(n);
+                            }
+                            continue;
                         }
-                        save(fd);
-                        if n != fd {
-                            sys::dup2(n, fd);
-                        }
-                        if t.ends_with('-') {
-                            sys::close(n);
-                        }
-                        continue;
                     }
                     if matches!(r.kind, RedirKind::DupOut) && r.fd.is_none() {
                         both = true;
@@ -1216,26 +1379,28 @@ impl Shell {
                 sherr!("redirection failed: {}", sys::last_error());
                 return Ok(false);
             }
-            save(fd);
+            self.save_redir_fd(fd, save_frame);
             if newfd != fd {
                 sys::dup2(newfd, fd);
                 sys::close(newfd);
             }
             if both {
-                save(2);
+                self.save_redir_fd(2, save_frame);
                 sys::dup2(fd, 2);
             }
         }
         Ok(true)
     }
 
-    pub fn restore_redirs(&mut self, saved: Vec<(i32, i32)>) {
-        for (fd, s) in saved.into_iter().rev() {
-            if s >= 0 {
-                sys::dup2(s, fd);
-                sys::close(s);
-            } else {
-                sys::close(fd);
+    pub fn pop_redirs(&mut self) {
+        if let Some(saved) = self.saved_redirs_stack.pop() {
+            for (fd, s) in saved.into_iter().rev() {
+                if s >= 0 {
+                    sys::dup2(s, fd);
+                    sys::close(s);
+                } else {
+                    sys::close(fd);
+                }
             }
         }
     }
@@ -1266,14 +1431,13 @@ impl Shell {
         self.last_subst = None;
         if let Some(l) = sc.words.first().and_then(word_literal_str) {
             if DECL.contains(&l) && !self.funcs.contains_key(l) {
-                let mut saved = Vec::new();
-                let ok = self.apply_redirs(&sc.redirs, Some(&mut saved));
+                let ok = self.apply_redirs_scoped(&sc.redirs);
                 let r = match ok {
                     Ok(true) => self.exec_decl(l, sc),
                     Ok(false) => Ok(1),
                     Err(e) => Err(e),
                 };
-                self.restore_redirs(saved);
+                self.pop_redirs();
                 return r;
             }
         }
@@ -1294,9 +1458,8 @@ impl Shell {
         }
         let argv = self.expand_words(&sc.words)?;
         if argv.is_empty() {
-            let mut saved = Vec::new();
-            let ok = self.apply_redirs(&sc.redirs, Some(&mut saved));
-            self.restore_redirs(saved);
+            let ok = self.apply_redirs_scoped(&sc.redirs);
+            self.pop_redirs();
             if !ok? {
                 return Ok(1);
             }
@@ -1339,15 +1502,14 @@ impl Shell {
     }
 
     fn with_context(&mut self, assigns: &[Assign], redirs: &[Redir], f: impl FnOnce(&mut Shell) -> R) -> R {
-        let mut saved = Vec::new();
-        match self.apply_redirs(redirs, Some(&mut saved)) {
+        match self.apply_redirs_scoped(redirs) {
             Ok(true) => {}
             Ok(false) => {
-                self.restore_redirs(saved);
+                self.pop_redirs();
                 return Ok(1);
             }
             Err(e) => {
-                self.restore_redirs(saved);
+                self.pop_redirs();
                 return Err(e);
             }
         }
@@ -1356,8 +1518,8 @@ impl Shell {
             self.scopes.push(fx_map());
             for a in assigns {
                 if let Err(e) = self.do_assign(a, true, false) {
-                    self.scopes.pop();
-                    self.restore_redirs(saved);
+                    self.pop_scope();
+                    self.pop_redirs();
                     return Err(e);
                 }
                 if let Some(v) = self.scopes.last_mut().unwrap().get_mut(&a.name) {
@@ -1367,10 +1529,38 @@ impl Shell {
         }
         let r = f(self);
         if pushed {
-            self.scopes.pop();
+            self.pop_scope();
         }
-        self.restore_redirs(saved);
+        self.pop_redirs();
         r
+    }
+
+    pub fn exec_builtin_argv(&mut self, args: &[String], env: &[(String, String)]) -> R {
+        let rest = if args.first().map(|s| s.as_str()) == Some("--") {
+            &args[1..]
+        } else {
+            args
+        };
+        if rest.is_empty() {
+            return Ok(0);
+        }
+        match self.find_command(&rest[0]) {
+            Some(path) => {
+                if self.interactive {
+                    self.async_rt.quiesce();
+                    self.history.flush();
+                }
+                self.do_exec(&path, rest, env)
+            }
+            None => {
+                sherr!("exec: {}: not found", rest[0]);
+                if self.interactive {
+                    Ok(127)
+                } else {
+                    Err(Flow::Exit(127))
+                }
+            }
+        }
     }
 
     fn dispatch(&mut self, argv: Vec<String>, assigns: &[Assign], redirs: &[Redir], direct: bool, skip_funcs: bool) -> R {
@@ -1382,30 +1572,11 @@ impl Shell {
         }
         if crate::builtins::is_builtin(&name) {
             if name == "exec" {
-                if !self.apply_redirs(redirs, None)? {
+                if !self.apply_redirs(redirs, false)? {
                     return Ok(1);
                 }
-                let args: Vec<String> = argv[1..].iter().filter(|a| *a != "--").cloned().collect();
-                if args.is_empty() {
-                    return Ok(0);
-                }
                 let env = self.assign_env(assigns)?;
-                return match self.find_command(&args[0]) {
-                    Some(path) => {
-                        if self.interactive {
-                            self.history.flush();
-                        }
-                        self.do_exec(&path, &args, &env)
-                    }
-                    None => {
-                        sherr!("exec: {}: not found", args[0]);
-                        if self.interactive {
-                            Ok(127)
-                        } else {
-                            Err(Flow::Exit(127))
-                        }
-                    }
-                };
+                return self.exec_builtin_argv(&argv[1..], &env);
             }
             return self.with_context(assigns, redirs, |sh| sh.run_builtin(&name, &argv));
         }
@@ -1554,7 +1725,11 @@ impl Shell {
         let mut from_hash = false;
         let path = if has_custom_path && !name.contains('/') {
             let p = env.iter().find(|(k, _)| k == "PATH").unwrap().1.as_str();
-            p.split(':').map(|d| format!("{}/{}", if d.is_empty() { "." } else { d }, name)).find(|f| sys::is_executable(f))
+            if p.is_empty() {
+                None
+            } else {
+                p.split(':').map(|d| format!("{}/{}", if d.is_empty() { "." } else { d }, name)).find(|f| sys::is_executable(f))
+            }
         } else if name.contains('/') && !direct && !self.job_control && redirs.is_empty() {
             Some(name.clone())
         } else {
@@ -1564,19 +1739,18 @@ impl Shell {
         let path = match path {
             Some(p) => p,
             None => {
-                let mut saved = Vec::new();
-                let ok = self.apply_redirs(redirs, Some(&mut saved));
+                let ok = self.apply_redirs_scoped(redirs);
                 let r = match ok {
                     Ok(true) => self.command_not_found(&argv),
                     Ok(false) => Ok(1),
                     Err(e) => Err(e),
                 };
-                self.restore_redirs(saved);
+                self.pop_redirs();
                 return r;
             }
         };
         if direct {
-            match self.apply_redirs(redirs, None) {
+            match self.apply_redirs(redirs, false) {
                 Ok(true) => {}
                 _ => self.exit_child(1),
             }
@@ -1658,7 +1832,7 @@ impl Shell {
         let pid = self.fork()?;
         if pid == 0 {
             self.child_setup(jc, 0, true);
-            match self.apply_redirs(redirs, None) {
+            match self.apply_redirs(redirs, false) {
                 Ok(true) => {}
                 _ => sys::_exit(1),
             }
@@ -1851,7 +2025,7 @@ impl Shell {
         self.func_depth -= 1;
         self.loop_depth = saved_loop;
         self.pos_params = saved_pos;
-        self.scopes.pop();
+        self.pop_scope();
         if let Ok(s) = &r {
             self.last_status = *s;
         }
@@ -1910,38 +2084,64 @@ impl Shell {
         set.into_iter().collect()
     }
 
-    fn exec_decl(&mut self, cmd: &str, sc: &SimpleCmd) -> R {
-        enum Item<'a> {
-            A(&'a Assign),
-            NV(String, String, bool),
-            Name(String),
-        }
+    pub fn exec_decl_argv(&mut self, cmd: &str, args: &[String]) -> R {
         let mut flags = String::new();
-        let mut items: Vec<Item> = Vec::new();
+        let mut stop_opts = false;
+        let mut items: Vec<DeclItem<'_>> = Vec::new();
+        for s in args {
+            if !stop_opts && items.is_empty() && s.len() > 1 && (s.starts_with('-') || s.starts_with('+')) {
+                if s == "--" {
+                    stop_opts = true;
+                } else if s.starts_with('-') {
+                    flags.push_str(&s[1..]);
+                }
+            } else if let Some(eq) = s.find('=') {
+                let (n, v) = (&s[..eq], &s[eq + 1..]);
+                match n.strip_suffix('+') {
+                    Some(n) => items.push(DeclItem::NV(n.to_string(), v.to_string(), true)),
+                    None => items.push(DeclItem::NV(n.to_string(), v.to_string(), false)),
+                }
+            } else {
+                items.push(DeclItem::Name(s.clone()));
+            }
+        }
+        self.exec_decl_items(cmd, &flags, items)
+    }
+
+    fn exec_decl(&mut self, cmd: &str, sc: &SimpleCmd) -> R {
+        let mut flags = String::new();
+        let mut stop_opts = false;
+        let mut items: Vec<DeclItem<'_>> = Vec::new();
         for w in &sc.words[1..] {
             if let [WordPart::Assign(a)] = &w[..] {
-                items.push(Item::A(a));
+                items.push(DeclItem::A(a));
                 continue;
             }
             for s in self.expand_words(std::slice::from_ref(w))? {
-                if items.is_empty() && s.len() > 1 && (s.starts_with('-') || s.starts_with('+')) {
-                    if s.starts_with('-') && s != "--" {
+                if !stop_opts && items.is_empty() && s.len() > 1 && (s.starts_with('-') || s.starts_with('+')) {
+                    if s == "--" {
+                        stop_opts = true;
+                    } else if s.starts_with('-') {
                         flags.push_str(&s[1..]);
                     }
                 } else if let Some(eq) = s.find('=') {
                     let (n, v) = (&s[..eq], &s[eq + 1..]);
                     match n.strip_suffix('+') {
-                        Some(n) => items.push(Item::NV(n.to_string(), v.to_string(), true)),
-                        None => items.push(Item::NV(n.to_string(), v.to_string(), false)),
+                        Some(n) => items.push(DeclItem::NV(n.to_string(), v.to_string(), true)),
+                        None => items.push(DeclItem::NV(n.to_string(), v.to_string(), false)),
                     }
                 } else {
-                    items.push(Item::Name(s));
+                    items.push(DeclItem::Name(s));
                 }
             }
         }
-        for a in &sc.assigns {
-            self.do_assign(a, false, false)?;
-        }
+        // Prefix assignments on declaration builtins are scoped to the command invocation
+        // rather than leaking permanently into the global environment.
+        let _prefix_env = self.assign_env(&sc.assigns)?;
+        self.exec_decl_items(cmd, &flags, items)
+    }
+
+    fn exec_decl_items(&mut self, cmd: &str, flags: &str, items: Vec<DeclItem<'_>>) -> R {
         if cmd == "local" && self.func_depth == 0 {
             sherr!("local: can only be used in a function");
             return Ok(1);
@@ -1955,7 +2155,7 @@ impl Shell {
             let mut names: Vec<String> = items
                 .iter()
                 .filter_map(|i| match i {
-                    Item::Name(n) => Some(n.clone()),
+                    DeclItem::Name(n) => Some(n.clone()),
                     _ => None,
                 })
                 .collect();
@@ -1983,7 +2183,7 @@ impl Shell {
             let names: Vec<String> = items
                 .iter()
                 .filter_map(|i| match i {
-                    Item::Name(n) => Some(n.clone()),
+                    DeclItem::Name(n) => Some(n.clone()),
                     _ => None,
                 })
                 .collect();
@@ -2031,7 +2231,7 @@ impl Shell {
         let mut status = 0;
         for item in items {
             let name = match item {
-                Item::A(a) => {
+                DeclItem::A(a) => {
                     if cmd == "export" && a.append && matches!(a.value, crate::ast::AssignVal::Array(_)) {
                         sherr!("{}: append to array not allowed with export", cmd);
                         status = 1;
@@ -2040,7 +2240,7 @@ impl Shell {
                     self.do_assign(a, is_local, map)?;
                     a.name.clone()
                 }
-                Item::NV(n, v, append) => {
+                DeclItem::NV(n, v, append) => {
                     if !crate::parser::is_name(&n) {
                         sherr!("{}: `{}': not a valid identifier", cmd, n);
                         status = 1;
@@ -2055,7 +2255,7 @@ impl Shell {
                     }
                     n
                 }
-                Item::Name(n) => {
+                DeclItem::Name(n) => {
                     if !crate::parser::is_name(&n) {
                         sherr!("{}: `{}': not a valid identifier", cmd, n);
                         status = 1;
@@ -2100,6 +2300,12 @@ impl Shell {
         }
         Ok(status)
     }
+}
+
+enum DeclItem<'a> {
+    A(&'a Assign),
+    NV(String, String, bool),
+    Name(String),
 }
 
 #[inline]
@@ -2148,8 +2354,9 @@ fn word_part_is_pure(p: &WordPart) -> bool {
         WordPart::Lit(_) | WordPart::Quoted(_) | WordPart::Tilde(_) => true,
         WordPart::DQuote(inner) => inner.iter().all(word_part_is_pure),
         WordPart::Arith(ca) => ca.is_pure(),
-        // Nested command substitutions preserve parent state on their own.
-        WordPart::CmdSubst(_) => true,
+        // Nested command substitutions may have external side effects; do not run them
+        // in the speculative fast path where bailout would re-execute them in a subshell.
+        WordPart::CmdSubst(_) => false,
         WordPart::Param(pe) => {
             if pe.name == "RANDOM" {
                 return false;

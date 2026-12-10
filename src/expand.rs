@@ -118,6 +118,13 @@ impl FB {
         }
         s
     }
+    fn into_regex(self) -> String {
+        let mut s = String::new();
+        for f in self.done.iter().chain(std::iter::once(&self.cur)) {
+            s.push_str(&to_regex(f));
+        }
+        s
+    }
 }
 
 fn needs_glob(f: &Field) -> bool {
@@ -161,6 +168,17 @@ fn to_pattern(f: &Field) -> String {
     let mut s = String::with_capacity(f.len());
     for (c, q) in f {
         if *q && matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '!' | '+' | '@' | '^' | '-') {
+            s.push('\\');
+        }
+        s.push(*c);
+    }
+    s
+}
+
+fn to_regex(f: &Field) -> String {
+    let mut s = String::with_capacity(f.len());
+    for (c, q) in f {
+        if *q && matches!(c, '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '|') {
             s.push('\\');
         }
         s.push(*c);
@@ -220,14 +238,14 @@ fn sequence(body: &[It]) -> Option<Vec<Vec<It>>> {
                 x.to_string()
             });
             if a <= b {
-                x += step;
-                if x > b {
-                    break;
+                match x.checked_add(step) {
+                    Some(nx) if nx <= b => x = nx,
+                    _ => break,
                 }
             } else {
-                x -= step;
-                if x < b {
-                    break;
+                match x.checked_sub(step) {
+                    Some(nx) if nx >= b => x = nx,
+                    _ => break,
                 }
             }
         }
@@ -241,14 +259,14 @@ fn sequence(body: &[It]) -> Option<Vec<Vec<It>>> {
         loop {
             v.push(((x as u8) as char).to_string());
             if a <= b {
-                x += step;
-                if x > b {
-                    break;
+                match x.checked_add(step) {
+                    Some(nx) if nx <= b => x = nx,
+                    _ => break,
                 }
             } else {
-                x -= step;
-                if x < b {
-                    break;
+                match x.checked_sub(step) {
+                    Some(nx) if nx >= b => x = nx,
+                    _ => break,
                 }
             }
         }
@@ -395,7 +413,19 @@ pub fn shell_quote(s: &str) -> String {
 
 fn is_at_expansion(p: &WordPart) -> bool {
     match p {
-        WordPart::Param(pe) => (pe.name == "@" && pe.index.is_none()) || pe.index.as_deref() == Some("@"),
+        WordPart::Param(pe) => {
+            if pe.indirect
+                || (pe.name == "@" && pe.index.is_none())
+                || pe.index.as_deref() == Some("@")
+            {
+                return true;
+            }
+            match &pe.op {
+                ParamOp::Default(_, w) | ParamOp::Alt(_, w) => w.iter().any(is_at_expansion),
+                _ => false,
+            }
+        }
+        WordPart::DQuote(inner) => inner.iter().any(is_at_expansion),
         _ => false,
     }
 }
@@ -446,6 +476,9 @@ impl arith::Env for Shell {
     }
     fn nounset(&self) -> bool {
         self.opts.nounset
+    }
+    fn is_map(&self, name: &str) -> bool {
+        matches!(self.var(name).map(|v| &v.val), Some(Val::Map(_)))
     }
 }
 
@@ -685,6 +718,16 @@ impl Shell {
         let mut fb = FB::new("", true);
         self.expand_parts(w, false, false, &mut fb)?;
         Ok(fb.into_pattern())
+    }
+
+    /// Expand to a POSIX ERE regex in which quoted metacharacters are escaped.
+    pub fn expand_regex(&mut self, w: &Word) -> Result<String, Flow> {
+        if let [WordPart::Lit(s)] = w.as_slice() {
+            return Ok(s.clone());
+        }
+        let mut fb = FB::new("", true);
+        self.expand_parts(w, false, false, &mut fb)?;
+        Ok(fb.into_regex())
     }
 
     fn expand_tilde(&mut self, user: &str) -> String {
@@ -1025,35 +1068,46 @@ impl Shell {
     }
 
     fn expand_param(&mut self, p: &ParamExp, quoted: bool, fb: &mut FB) -> Result<(), Flow> {
+        let mut indirect_empty = false;
         let (name, index): (Cow<'_, str>, Option<Cow<'_, str>>) = if p.indirect {
             let target = match self.param_value(&p.name, p.index.as_deref())? {
                 PV::Str(s) => s,
                 _ => String::new(),
             };
             if target.is_empty() {
-                return Ok(());
-            }
-            match target.find('[') {
-                Some(i) if target.ends_with(']') => (
-                    Cow::Owned(target[..i].to_string()),
-                    Some(Cow::Owned(target[i + 1..target.len() - 1].to_string())),
-                ),
-                _ => (Cow::Owned(target), None),
+                indirect_empty = true;
+                (Cow::Borrowed(&p.name), None)
+            } else {
+                match target.find('[') {
+                    Some(i) if target.ends_with(']') => (
+                        Cow::Owned(target[..i].to_string()),
+                        Some(Cow::Owned(target[i + 1..target.len() - 1].to_string())),
+                    ),
+                    _ => (Cow::Owned(target), None),
+                }
             }
         } else {
             (Cow::Borrowed(&p.name), p.index.as_deref().map(Cow::Borrowed))
         };
         if let ParamOp::Keys = p.op {
-            let keys = match self.var(&name).map(|v| &v.val) {
-                Some(Val::Arr(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
-                Some(Val::Map(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
-                Some(Val::Str(_)) | Some(Val::Int(_)) => vec!["0".to_string()],
-                _ => Vec::new(),
+            let keys = if indirect_empty {
+                Vec::new()
+            } else {
+                match self.var(&name).map(|v| &v.val) {
+                    Some(Val::Arr(a)) => (0..a.len()).map(|i| i.to_string()).collect(),
+                    Some(Val::Map(m)) => m.iter().map(|(k, _)| k.clone()).collect(),
+                    Some(Val::Str(_)) | Some(Val::Int(_)) => vec!["0".to_string()],
+                    _ => Vec::new(),
+                }
             };
             self.emit_pv(PV::List(keys, index.as_deref() == Some("@")), quoted, fb);
             return Ok(());
         }
-        let val = self.param_value(&name, index.as_deref())?;
+        let val = if indirect_empty {
+            PV::Unset
+        } else {
+            self.param_value(&name, index.as_deref())?
+        };
         let is_unset = match &val {
             PV::Unset => true,
             PV::List(v, _) => v.is_empty(),
@@ -1273,13 +1327,27 @@ impl Shell {
                 self.store(&a.name, new, local)
             }
             AssignVal::Array(elems) => {
-                // Fast path for simple append (a+=(...)): mutate in place instead
-                // of cloning the whole array on every assignment.
-                if a.append && elems.iter().all(|(k, _)| k.is_none()) {
+                let is_existing_map = matches!(self.var(&a.name).map(|v| &v.val), Some(Val::Map(_)));
+                let is_map = force_map
+                    || (is_existing_map && !local)
+                    || (is_existing_map && self.scopes.last().unwrap().contains_key(&a.name));
+                // Fast path for simple indexed-array append (a+=(...)): mutate in place
+                // instead of cloning the whole array on every assignment.
+                if !is_map && a.append && elems.iter().all(|(k, _)| k.is_none()) {
+                    let mut new_items = Vec::new();
+                    for (_, w) in elems {
+                        self.expand_word_into(w, &mut new_items)?;
+                    }
                     if local && !self.scopes.last().unwrap().contains_key(&a.name) {
-                        let _ = self.set_local(&a.name, Val::Arr(Vec::new()));
-                    } else if self.var(&a.name).is_none() {
-                        let _ = self.set(&a.name, Val::Arr(Vec::new()));
+                        return self.store(&a.name, Val::Arr(new_items), true);
+                    }
+                    if self.var(&a.name).is_none() {
+                        return self.store(&a.name, Val::Arr(new_items), false);
+                    }
+                    if let Some(v) = self.var(&a.name) {
+                        if v.readonly {
+                            return self.fail(format!("{}: readonly variable", a.name));
+                        }
                     }
                     if let Some(v) = self.var_mut(&a.name) {
                         match &v.val {
@@ -1290,17 +1358,11 @@ impl Shell {
                             Val::Int(n) => {
                                 v.val = Val::Arr(vec![n.to_string()]);
                             }
-                            _ => {}
+                            Val::Arr(_) => {}
+                            _ => {
+                                v.val = Val::Arr(Vec::new());
+                            }
                         }
-                        if !matches!(v.val, Val::Arr(_)) {
-                            v.val = Val::Arr(Vec::new());
-                        }
-                    }
-                    let mut new_items = Vec::new();
-                    for (_, w) in elems {
-                        self.expand_word_into(w, &mut new_items)?;
-                    }
-                    if let Some(v) = self.var_mut(&a.name) {
                         if let Val::Arr(arr) = &mut v.val {
                             arr.extend(new_items);
                             return Ok(());
@@ -1308,7 +1370,6 @@ impl Shell {
                     }
                 }
                 let cur = self.var(&a.name).map(|v| v.val.clone());
-                let is_map = force_map || (matches!(cur, Some(Val::Map(_))) && !local) || (matches!(cur, Some(Val::Map(_))) && self.scopes.last().unwrap().contains_key(&a.name));
                 if is_map {
                     let mut m = match (a.append, cur) {
                         (true, Some(Val::Map(m))) => m,

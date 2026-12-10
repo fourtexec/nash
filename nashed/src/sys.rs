@@ -52,11 +52,18 @@ pub fn find_in_path(cmd: &str) -> Option<String> {
         return is_executable(cmd).then(|| cmd.to_string());
     }
     let path = std::env::var("PATH").unwrap_or_default();
+    if path.is_empty() {
+        return None;
+    }
     for dir in path.split(':') {
-        let full = if dir.is_empty() {
-            cmd.to_string()
+        if dir.is_empty() {
+            continue;
+        }
+        let trimmed = dir.trim_end_matches('/');
+        let full = if trimmed.is_empty() {
+            format!("/{}", cmd)
         } else {
-            format!("{}/{}", dir.trim_end_matches('/'), cmd)
+            format!("{}/{}", trimmed, cmd)
         };
         if is_executable(&full) {
             return Some(full);
@@ -92,12 +99,21 @@ pub fn random_u64() -> u64 {
 /// Exclusively create a new temporary file with an unpredictable name and
 /// explicit permissions (`O_CREAT | O_EXCL`), preventing symlink attacks.
 pub fn create_temp_file(dir: &str, prefix: &str, mode: u32) -> std::io::Result<(String, File)> {
-    let dir = dir.trim_end_matches('/');
-    let dir = if dir.is_empty() { "." } else { dir };
+    let is_root = !dir.is_empty() && dir.bytes().all(|b| b == b'/');
+    let dir = if is_root {
+        "/"
+    } else {
+        let trimmed = dir.trim_end_matches('/');
+        if trimmed.is_empty() { "." } else { trimmed }
+    };
     let pid = getpid();
     for _ in 0..64 {
         let rand = random_u64();
-        let path = format!("{}/{}{}-{:016x}", dir, prefix, pid, rand);
+        let path = if dir == "/" {
+            format!("/{}{}-{:016x}", prefix, pid, rand)
+        } else {
+            format!("{}/{}{}-{:016x}", dir, prefix, pid, rand)
+        };
         match OpenOptions::new().write(true).create_new(true).mode(mode).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -185,11 +201,6 @@ pub fn get_login_shell_for(user: &str) -> String {
     }
 }
 
-/// Return the current user's configured login shell, or empty string if unknown.
-pub fn get_login_shell() -> String {
-    let (user, _) = current_user();
-    get_login_shell_for(&user)
-}
 
 /// Safely single-quote a string for POSIX shell snippets.
 pub fn shell_quote(s: &str) -> String {
@@ -216,4 +227,41 @@ pub fn shell_quote(s: &str) -> String {
 /// `/etc/shells` or passing to `chsh`.
 pub fn is_safe_shell_path(path: &str) -> bool {
     !path.is_empty() && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Resolve the target user and home directory, honoring `SUDO_USER` when running as root.
+pub fn user_home() -> (String, String) {
+    let (user, pw_home) = current_user();
+    let sudo_active = geteuid() == 0
+        && std::env::var("SUDO_USER")
+            .map(|u| !u.is_empty() && u != "root")
+            .unwrap_or(false);
+    let home = if sudo_active {
+        pw_home
+            .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()))
+            .unwrap_or_else(|| "/".into())
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .or(pw_home)
+            .unwrap_or_else(|| "/".into())
+    };
+    (user, home)
+}
+
+/// When running as root under `sudo`, transfer ownership of a newly created file
+/// to the invoking user.
+pub fn chown_to_user(path: &str, user: &str) {
+    if geteuid() != 0 || user.is_empty() || user == "root" {
+        return;
+    }
+    let Ok(c_user) = CString::new(user) else { return };
+    let Ok(c_path) = CString::new(path) else { return };
+    unsafe {
+        let pw = libc::getpwnam(c_user.as_ptr());
+        if !pw.is_null() {
+            libc::chown(c_path.as_ptr(), (*pw).pw_uid, (*pw).pw_gid);
+        }
+    }
 }

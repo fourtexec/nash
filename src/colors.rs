@@ -163,14 +163,22 @@ pub struct LsColors {
 impl LsColors {
     pub fn parse(s: &str) -> LsColors {
         let mut types = HashMap::new();
-        let mut suffixes = Vec::new();
+        let mut suffix_map = HashMap::new();
         for item in s.split(':') {
             if let Some((k, v)) = item.split_once('=') {
                 if v.is_empty() || !v.chars().all(|c| c.is_ascii_digit() || c == ';') {
                     continue;
                 }
                 match k.strip_prefix('*') {
-                    Some(suf) => suffixes.push((suf.to_lowercase(), v.to_string())),
+                    Some(suf) if !suf.is_empty() => {
+                        let key = suf.to_lowercase();
+                        if v == "0" || v == "00" {
+                            suffix_map.remove(&key);
+                        } else {
+                            suffix_map.insert(key, v.to_string());
+                        }
+                    }
+                    Some(_) => {}
                     None => {
                         types.insert(k.to_string(), v.to_string());
                     }
@@ -178,7 +186,8 @@ impl LsColors {
             }
         }
         // longest suffix wins (*.tar.gz before *.gz)
-        suffixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let mut suffixes: Vec<(String, String)> = suffix_map.into_iter().collect();
+        suffixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         LsColors { types, suffixes }
     }
 

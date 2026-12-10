@@ -40,16 +40,29 @@ pub struct History {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn unescape(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
         if c == '\\' {
             match it.next() {
                 Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
                 Some(o) => out.push(o),
                 None => out.push('\\'),
             }
@@ -61,7 +74,7 @@ fn unescape(s: &str) -> String {
 }
 
 fn format_entry(e: &Entry) -> String {
-    format!("{}\t{}\t{}\t{}\t{}\n", e.ts, e.dur_ms, e.status, e.cwd.replace('\t', " "), escape(&e.cmd))
+    format!("{}\t{}\t{}\t{}\t{}\n", e.ts, e.dur_ms, e.status, escape(&e.cwd), escape(&e.cmd))
 }
 
 impl History {
@@ -76,11 +89,14 @@ impl History {
             Err(_) => return,
         };
         let mut lines = 0;
-        for line in data.lines() {
+        for line in data.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
             lines += 1;
             let mut it = line.splitn(5, '\t');
             if let (Some(ts), Some(dur), Some(st), Some(cwd), Some(cmd)) = (it.next(), it.next(), it.next(), it.next(), it.next()) {
-                self.entries.push(Entry::new(unescape(cmd), cwd.to_string(), ts.parse().unwrap_or(0), st.parse().unwrap_or(0), dur.parse().unwrap_or(0)));
+                self.entries.push(Entry::new(unescape(cmd), unescape(cwd), ts.parse().unwrap_or(0), st.parse().unwrap_or(0), dur.parse().unwrap_or(0)));
             }
         }
         if self.entries.len() > self.max {

@@ -99,14 +99,34 @@ fn pad(s: String, width: usize, left: bool, zero: bool) -> String {
     if left {
         format!("{}{}", s, " ".repeat(fill))
     } else if zero {
-        let (sign, digits) = if s.starts_with('-') || s.starts_with('+') { s.split_at(1) } else { ("", s.as_str()) };
-        format!("{}{}{}", sign, "0".repeat(fill), digits)
+        let prefix_len = if s.starts_with("0x") || s.starts_with("0X") {
+            2
+        } else if s.starts_with('-') || s.starts_with('+') || s.starts_with(' ') {
+            if s[1..].starts_with("0x") || s[1..].starts_with("0X") { 3 } else { 1 }
+        } else {
+            0
+        };
+        let (prefix, digits) = s.split_at(prefix_len);
+        format!("{}{}{}", prefix, "0".repeat(fill), digits)
     } else {
         format!("{}{}", " ".repeat(fill), s)
     }
 }
 
+fn fmt_non_finite(x: f64, upper: bool) -> Option<&'static str> {
+    if x.is_nan() {
+        Some(if upper { "NAN" } else { "nan" })
+    } else if x.is_infinite() {
+        Some(if upper { "INF" } else { "inf" })
+    } else {
+        None
+    }
+}
+
 fn fmt_exp(x: f64, prec: usize, upper: bool) -> String {
+    if let Some(s) = fmt_non_finite(x, upper) {
+        return s.to_string();
+    }
     let s = format!("{:.*e}", prec, x);
     let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
     let e: i32 = exp.parse().unwrap_or(0);
@@ -119,6 +139,9 @@ fn fmt_exp(x: f64, prec: usize, upper: bool) -> String {
 }
 
 fn fmt_g(x: f64, prec: usize, upper: bool, alt: bool) -> String {
+    if let Some(s) = fmt_non_finite(x, upper) {
+        return s.to_string();
+    }
     let p = if prec == 0 { 1 } else { prec };
     if x == 0.0 {
         return "0".into();
@@ -273,18 +296,21 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
             let mut prec: Option<usize> = None;
             if i < f.len() && f[i] == '.' {
                 i += 1;
-                let mut p = 0usize;
                 if i < f.len() && f[i] == '*' {
-                    p = (next(&mut ai).map(|a| parse_int_arg(&a, &mut ok)).unwrap_or(0).max(0) as usize).min(MAX_PRINTF_WIDTH);
+                    let p_raw = next(&mut ai).map(|a| parse_int_arg(&a, &mut ok)).unwrap_or(0);
+                    if p_raw >= 0 {
+                        prec = Some((p_raw as usize).min(MAX_PRINTF_WIDTH));
+                    }
                     i += 1;
                 } else {
+                    let mut p = 0usize;
                     while i < f.len() && f[i].is_ascii_digit() {
                         let d = f[i].to_digit(10).unwrap() as usize;
                         p = p.saturating_mul(10).saturating_add(d).min(MAX_PRINTF_WIDTH);
                         i += 1;
                     }
+                    prec = Some(p);
                 }
-                prec = Some(p);
             }
             while i < f.len() && matches!(f[i], 'l' | 'h' | 'j' | 'z' | 'L') {
                 i += 1;
@@ -331,7 +357,11 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
                 }
                 'd' | 'i' => {
                     let v = next(&mut ai).map(|a| parse_int_arg(&a, &mut ok)).unwrap_or(0);
-                    let mut s = v.unsigned_abs().to_string();
+                    let mut s = if v == 0 && prec == Some(0) {
+                        String::new()
+                    } else {
+                        v.unsigned_abs().to_string()
+                    };
                     if let Some(p) = prec {
                         if s.len() < p {
                             s = format!("{}{}", "0".repeat(p - s.len()), s);
@@ -342,11 +372,15 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
                 }
                 'u' | 'o' | 'x' | 'X' => {
                     let v = next(&mut ai).map(|a| parse_int_arg(&a, &mut ok)).unwrap_or(0) as u64;
-                    let mut s = match conv {
-                        'u' => v.to_string(),
-                        'o' => format!("{:o}", v),
-                        'x' => format!("{:x}", v),
-                        _ => format!("{:X}", v),
+                    let mut s = if v == 0 && prec == Some(0) {
+                        if alt && conv == 'o' { "0".to_string() } else { String::new() }
+                    } else {
+                        match conv {
+                            'u' => v.to_string(),
+                            'o' => format!("{:o}", v),
+                            'x' => format!("{:x}", v),
+                            _ => format!("{:X}", v),
+                        }
                     };
                     if let Some(p) = prec {
                         if s.len() < p {
@@ -355,7 +389,9 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
                     }
                     if alt && v != 0 {
                         s = match conv {
-                            'o' => format!("0{}", s),
+                            'o' => {
+                                if s.starts_with('0') { s } else { format!("0{}", s) }
+                            }
                             'x' => format!("0x{}", s),
                             'X' => format!("0X{}", s),
                             _ => s,
@@ -374,15 +410,24 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
                         }
                     };
                     let p = prec.unwrap_or(6).min(1000);
-                    let body = match conv {
-                        'f' | 'F' => format!("{:.*}", p, v.abs()),
-                        'e' => fmt_exp(v.abs(), p, false),
-                        'E' => fmt_exp(v.abs(), p, true),
-                        'g' => fmt_g(v.abs(), p, false, alt),
-                        _ => fmt_g(v.abs(), p, true, alt),
+                    let upper = matches!(conv, 'F' | 'E' | 'G');
+                    let body = if let Some(nf) = fmt_non_finite(v, upper) {
+                        nf.to_string()
+                    } else {
+                        match conv {
+                            'f' | 'F' => format!("{:.*}", p, v.abs()),
+                            'e' => fmt_exp(v.abs(), p, false),
+                            'E' => fmt_exp(v.abs(), p, true),
+                            'g' => fmt_g(v.abs(), p, false, alt),
+                            _ => fmt_g(v.abs(), p, true, alt),
+                        }
                     };
-                    let s = if v < 0.0 || (v == 0.0 && v.is_sign_negative()) { format!("-{}", body) } else { sign(body, false) };
-                    out.push_str(&pad(s, width, left, zero));
+                    let s = if !v.is_nan() && (v < 0.0 || (v == 0.0 && v.is_sign_negative())) {
+                        format!("-{}", body)
+                    } else {
+                        sign(body, false)
+                    };
+                    out.push_str(&pad(s, width, left, zero && v.is_finite()));
                 }
                 other => {
                     sherr!("printf: `{}': invalid format character", other);
@@ -395,20 +440,6 @@ pub fn printf_format(fmt: &str, args: &[String]) -> (String, bool) {
         }
     }
     (out, ok)
-}
-
-pub fn normalize_path(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for c in path.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    format!("/{}", parts.join("/"))
 }
 
 pub fn fmt_duration(ms: u64) -> String {
@@ -578,15 +609,37 @@ impl Shell {
                 Err(Flow::Exit(n))
             }
             "return" => {
-                let n = args.first().and_then(|a| a.parse::<i64>().ok()).map(|n| (n & 0xff) as i32).unwrap_or(self.last_status);
                 if self.func_depth == 0 && self.source_depth == 0 {
                     sherr!("return: can only `return' from a function or sourced script");
                     return Ok(1);
                 }
+                let n = match args.first() {
+                    Some(a) => match a.parse::<i64>() {
+                        Ok(n) => (n & 0xff) as i32,
+                        Err(_) => {
+                            sherr!("return: {}: numeric argument required", a);
+                            2
+                        }
+                    },
+                    None => self.last_status,
+                };
                 Err(Flow::Return(n))
             }
             "break" | "continue" => {
-                let n = args.first().and_then(|a| a.parse::<u32>().ok()).unwrap_or(1).max(1);
+                let n = match args.first() {
+                    Some(a) => match a.parse::<i64>() {
+                        Ok(n) if n >= 1 => n.min(u32::MAX as i64) as u32,
+                        Ok(_) => {
+                            sherr!("{}: {}: loop count out of range", name, a);
+                            return Ok(1);
+                        }
+                        Err(_) => {
+                            sherr!("{}: {}: numeric argument required", name, a);
+                            return Ok(1);
+                        }
+                    },
+                    None => 1,
+                };
                 if self.loop_depth == 0 {
                     return Ok(0);
                 }
@@ -594,7 +647,16 @@ impl Shell {
                 Err(if name == "break" { Flow::Break(n) } else { Flow::Continue(n) })
             }
             "shift" => {
-                let n = args.first().and_then(|a| a.parse::<usize>().ok()).unwrap_or(1);
+                let n = match args.first() {
+                    Some(a) => match a.parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            sherr!("shift: {}: numeric argument required", a);
+                            return Ok(1);
+                        }
+                    },
+                    None => 1,
+                };
                 if n > self.pos_params.len() {
                     return Ok(1);
                 }
@@ -634,72 +696,104 @@ impl Shell {
                         "-o" | "-p" => {}
                         n => match on {
                             Some(v) => {
-                                self.opts.set(n, v);
-                            }
-                            None => {
-                                let v = self.opts.get(n).unwrap_or(false);
-                                if !quiet {
-                                    out!("{:<20}{}\n", n, if v { "on" } else { "off" });
-                                }
-                                if !v {
+                                if !self.opts.set(n, v) {
+                                    sherr!("shopt: {}: invalid shell option name", n);
                                     st = 1;
                                 }
                             }
+                            None => match self.opts.get(n) {
+                                Some(v) => {
+                                    if !quiet {
+                                        out!("{:<20}{}\n", n, if v { "on" } else { "off" });
+                                    }
+                                    if !v {
+                                        st = 1;
+                                    }
+                                }
+                                None => {
+                                    sherr!("shopt: {}: invalid shell option name", n);
+                                    st = 1;
+                                }
+                            },
                         },
                     }
                 }
                 Ok(st)
             }
             "unset" => {
-                let mut funcs = false;
+                #[derive(PartialEq, Eq)]
+                enum UnsetMode {
+                    Default,
+                    VarsOnly,
+                    FuncsOnly,
+                }
+                let mut mode = UnsetMode::Default;
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "-f" => mode = UnsetMode::FuncsOnly,
+                        "-v" => mode = UnsetMode::VarsOnly,
+                        "--" => {
+                            i += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                    i += 1;
+                }
                 let mut st = 0;
-                for a in args {
-                    match a.as_str() {
-                        "-f" => funcs = true,
-                        "-v" => funcs = false,
-                        n => {
-                            if funcs {
-                                self.remove_func(n);
-                            } else if let Some(i) = n.find('[').filter(|_| n.ends_with(']')) {
-                                let (vn, idx) = (&n[..i], &n[i + 1..n.len() - 1]);
-                                match self.var(vn).map(|v| v.val.clone()) {
-                                    Some(Val::Arr(mut arr)) => {
-                                        let mut k = self.arith(idx)?.as_i();
-                                        if k < 0 {
-                                            k += arr.len() as i64;
-                                        }
-                                        if k >= 0 && (k as usize) < arr.len() {
-                                            arr.remove(k as usize);
-                                            let _ = self.set(vn, Val::Arr(arr));
-                                        }
-                                    }
-                                    Some(Val::Map(mut m)) => {
-                                        let key = self.expand_string(idx)?;
-                                        m.retain(|(k, _)| *k != key);
-                                        let _ = self.set(vn, Val::Map(m));
-                                    }
-                                    _ => {}
+                for n in &args[i..] {
+                    let n = n.as_str();
+                    if mode == UnsetMode::FuncsOnly {
+                        self.remove_func(n);
+                    } else if let Some(bi) = n.find('[').filter(|_| n.ends_with(']')) {
+                        let (vn, idx) = (&n[..bi], &n[bi + 1..n.len() - 1]);
+                        match self.var(vn).map(|v| v.val.clone()) {
+                            Some(Val::Arr(mut arr)) => {
+                                let mut k = self.arith(idx)?.as_i();
+                                if k < 0 {
+                                    k += arr.len() as i64;
                                 }
-                            } else if self.var(n).is_some() || !self.funcs.contains_key(n) {
-                                if let Err(e) = self.unset_var(n) {
+                                if k >= 0 && (k as usize) < arr.len() {
+                                    arr.remove(k as usize);
+                                    if let Err(e) = self.set(vn, Val::Arr(arr)) {
+                                        sherr!("unset: {}", e);
+                                        st = 1;
+                                    }
+                                }
+                            }
+                            Some(Val::Map(mut m)) => {
+                                m.retain(|(k, _)| k != idx);
+                                if let Err(e) = self.set(vn, Val::Map(m)) {
                                     sherr!("unset: {}", e);
                                     st = 1;
                                 }
-                            } else {
-                                self.remove_func(n);
                             }
+                            _ => {}
                         }
+                    } else if mode == UnsetMode::VarsOnly || self.var(n).is_some() || !self.funcs.contains_key(n) {
+                        if let Err(e) = self.unset_var(n) {
+                            sherr!("unset: {}", e);
+                            st = 1;
+                        }
+                    } else {
+                        self.remove_func(n);
                     }
                 }
                 Ok(st)
             }
             "eval" => {
-                let src = args.join(" ");
+                let eval_args = if args.first().map(|a| a == "--").unwrap_or(false) { &args[1..] } else { args };
+                let src = eval_args.join(" ");
+                if src.trim().is_empty() {
+                    return Ok(0);
+                }
                 let name = self.script_name.clone();
                 self.run_source(&src, &name)
             }
             "." | "source" => {
-                let file = match args.first() {
+                let sargs = if args.first().map(|a| a == "--").unwrap_or(false) { &args[1..] } else { args };
+                let file = match sargs.first() {
                     Some(f) => f.clone(),
                     None => {
                         sherr!("{}: filename argument required", name);
@@ -707,16 +801,38 @@ impl Shell {
                     }
                 };
                 let mut path = file.clone();
-                if !file.contains('/') && !std::path::Path::new(&file).is_file() {
+                if !file.contains('/') {
                     let p = self.get("PATH").unwrap_or_default();
-                    if let Some(f) = p.split(':').map(|d| format!("{}/{}", d, file)).find(|f| std::path::Path::new(f).is_file()) {
+                    let found = if !p.is_empty() {
+                        p.split(':')
+                            .map(|d| {
+                                let dir = if d.is_empty() { "." } else { d };
+                                format!("{}/{}", dir, file)
+                            })
+                            .find(|f| std::path::Path::new(f).is_file())
+                    } else {
+                        None
+                    };
+                    if let Some(f) = found {
                         path = f;
                     }
                 }
-                self.source_file(&path, &args[1..])
+                self.source_file(&path, &sargs[1..])
             }
             "alias" => {
-                if args.is_empty() {
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "-p" => i += 1,
+                        "--" => {
+                            i += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                let rest = &args[i..];
+                if rest.is_empty() {
                     let mut v: Vec<_> = self.aliases.iter().collect();
                     v.sort();
                     for (k, val) in v {
@@ -725,13 +841,10 @@ impl Shell {
                     return Ok(0);
                 }
                 let mut st = 0;
-                for a in args {
-                    if a == "-p" || a == "--" {
-                        continue;
-                    }
+                for a in rest {
                     match a.find('=') {
-                        Some(i) if i > 0 => {
-                            self.set_alias(a[..i].to_string(), a[i + 1..].to_string());
+                        Some(eq) if eq > 0 => {
+                            self.set_alias(a[..eq].to_string(), a[eq + 1..].to_string());
                         }
                         _ => match self.aliases.get(a) {
                             Some(v) => {
@@ -771,6 +884,8 @@ impl Shell {
                     Ok(1)
                 }
             },
+            "declare" | "typeset" | "local" | "export" | "readonly" => self.exec_decl_argv(name, args),
+            "exec" => self.exec_builtin_argv(args, &[]),
             "hash" => {
                 if args.first().map(|a| a == "-r").unwrap_or(false) {
                     self.hash.clear();
@@ -815,19 +930,37 @@ impl Shell {
             "mapfile" | "readarray" => {
                 let mut trim = false;
                 let mut var = "MAPFILE".to_string();
-                for a in args {
-                    if a == "-t" {
-                        trim = true;
-                    } else if !a.starts_with('-') {
-                        var = a.clone();
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "-t" => trim = true,
+                        "--" => {
+                            if let Some(v) = args.get(i + 1) {
+                                var = v.clone();
+                            }
+                            break;
+                        }
+                        a if a.starts_with('-') => {}
+                        a => {
+                            var = a.to_string();
+                            break;
+                        }
                     }
+                    i += 1;
+                }
+                if !crate::parser::is_name(&var) {
+                    sherr!("{}: `{}': not a valid identifier", name, var);
+                    return Ok(2);
                 }
                 let data = String::from_utf8_lossy(&sys::read_all(0)).into_owned();
-                let mut lines: Vec<String> = data.split_inclusive('\n').map(|l| if trim { l.trim_end_matches('\n').to_string() } else { l.to_string() }).collect();
-                if lines.last().map(|l| l.is_empty()).unwrap_or(false) {
-                    lines.pop();
+                let lines: Vec<String> = data
+                    .split_inclusive('\n')
+                    .map(|l| if trim { l.trim_end_matches('\n').to_string() } else { l.to_string() })
+                    .collect();
+                if let Err(e) = self.set(&var, Val::Arr(lines)) {
+                    sherr!("{}: {}", name, e);
+                    return Ok(1);
                 }
-                let _ = self.set(&var, Val::Arr(lines));
                 Ok(0)
             }
             "test" => Ok(self.test_main(args)),
@@ -1058,11 +1191,19 @@ impl Shell {
                 Ok(1)
             }
             "count" => {
-                let mut n = args.len();
-                if !sys::isatty(0) {
+                let n = if !args.is_empty() {
+                    args.len()
+                } else if !sys::isatty(0) {
                     let data = sys::read_all(0);
-                    n += data.iter().filter(|b| **b == b'\n').count();
-                }
+                    if data.is_empty() {
+                        0
+                    } else {
+                        let nls = data.iter().filter(|&&b| b == b'\n').count();
+                        if *data.last().unwrap() == b'\n' { nls } else { nls + 1 }
+                    }
+                } else {
+                    0
+                };
                 out!("{}\n", n);
                 Ok(if n == 0 { 1 } else { 0 })
             }
@@ -1130,14 +1271,19 @@ impl Shell {
                 let mut require = false;
                 let mut logical = false;
                 let mut paths = Vec::new();
-                for a in args {
-                    match a.as_str() {
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
                         "-e" | "--canonicalize-existing" => require = true,
                         "-m" | "--canonicalize-missing" => logical = true,
-                        "--" => {}
+                        "--" => {
+                            paths.extend(args[i + 1..].iter().cloned());
+                            break;
+                        }
                         a if a.starts_with('-') => {}
-                        _ => paths.push(a.clone()),
+                        _ => paths.push(args[i].clone()),
                     }
+                    i += 1;
                 }
                 if paths.is_empty() {
                     sherr!("realpath: missing operand");
@@ -1197,16 +1343,17 @@ impl Shell {
                         c => color = Some(c.to_string()),
                     }
                 }
+                let base_offset = if bg { 40 } else { 30 };
                 let code = match color.as_deref() {
                     Some("normal") | None => "0".to_string(),
-                    Some("black") => "30".to_string(),
-                    Some("red") => "31".to_string(),
-                    Some("green") => "32".to_string(),
-                    Some("yellow") => "33".to_string(),
-                    Some("blue") => "34".to_string(),
-                    Some("magenta") => "35".to_string(),
-                    Some("cyan") => "36".to_string(),
-                    Some("white") => "37".to_string(),
+                    Some("black") => (base_offset + 0).to_string(),
+                    Some("red") => (base_offset + 1).to_string(),
+                    Some("green") => (base_offset + 2).to_string(),
+                    Some("yellow") => (base_offset + 3).to_string(),
+                    Some("blue") => (base_offset + 4).to_string(),
+                    Some("magenta") => (base_offset + 5).to_string(),
+                    Some("cyan") => (base_offset + 6).to_string(),
+                    Some("white") => (base_offset + 7).to_string(),
                     Some(c) if c.chars().all(|x| x.is_ascii_digit()) => {
                         let n: u8 = c.parse().unwrap_or(7);
                         if bg { format!("48;5;{}", n) } else { format!("38;5;{}", n) }
@@ -1214,9 +1361,6 @@ impl Shell {
                     Some(_) => "0".to_string(),
                 };
                 let mut seq = String::from("\x1b[");
-                if bg {
-                    // background color already encoded
-                }
                 if bold {
                     seq.push_str("1;");
                 }
@@ -1327,25 +1471,36 @@ impl Shell {
 
     fn builtin_cd(&mut self, args: &[String]) -> R {
         let mut physical = false;
+        let mut saw_dd = false;
         let mut rest: Vec<&String> = Vec::new();
-        for a in args {
-            match a.as_str() {
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
                 "-P" => physical = true,
-                "-L" | "--" => {}
-                _ => rest.push(a),
+                "-L" => physical = false,
+                "--" => {
+                    saw_dd = true;
+                    rest.extend(args[i + 1..].iter());
+                    break;
+                }
+                _ => {
+                    rest.extend(args[i..].iter());
+                    break;
+                }
             }
+            i += 1;
         }
         if rest.len() > 1 {
             sherr!("cd: too many arguments");
             return Ok(1);
         }
         let old = self.cwd();
-        let mut print = false;
+        let mut is_oldpwd = false;
         let target = match rest.first().map(|s| s.as_str()) {
             None => self.home(),
-            Some("-") => match self.get("OLDPWD") {
+            Some("-") if !saw_dd => match self.get("OLDPWD") {
                 Some(o) => {
-                    print = true;
+                    is_oldpwd = true;
                     o
                 }
                 None => {
@@ -1355,27 +1510,77 @@ impl Shell {
             },
             Some(t) => t.to_string(),
         };
-        let mut candidates = vec![target.clone()];
-        if !target.starts_with('/') && !target.starts_with('.') {
+        let mut candidates: Vec<(String, bool)> = Vec::new();
+        let skip_cdpath = target.starts_with('/')
+            || target == "."
+            || target == ".."
+            || target.starts_with("./")
+            || target.starts_with("../");
+        if !skip_cdpath {
             if let Some(cdpath) = self.get("CDPATH") {
-                for d in cdpath.split(':').filter(|d| !d.is_empty()) {
-                    candidates.push(format!("{}/{}", d, target));
-                    print = true;
+                if !cdpath.is_empty() {
+                    for d in cdpath.split(':') {
+                        if d.is_empty() {
+                            candidates.push((target.clone(), false));
+                        } else if d.ends_with('/') {
+                            candidates.push((format!("{}{}", d, target), true));
+                        } else {
+                            candidates.push((format!("{}/{}", d, target), true));
+                        }
+                    }
                 }
             }
         }
+        candidates.push((target.clone(), is_oldpwd));
+        let logical_normalize = |old_dir: &str, cand: &str| -> Option<String> {
+            let mut parts: Vec<String> = Vec::new();
+            if !cand.starts_with('/') {
+                for c in old_dir.split('/') {
+                    if !c.is_empty() && c != "." {
+                        parts.push(c.to_string());
+                    }
+                }
+            }
+            for c in cand.split('/') {
+                match c {
+                    "" | "." => {}
+                    ".." => {
+                        let prefix = format!("/{}", parts.join("/"));
+                        if !sys::is_dir(&prefix) {
+                            return None;
+                        }
+                        parts.pop();
+                    }
+                    comp => parts.push(comp.to_string()),
+                }
+            }
+            Some(format!("/{}", parts.join("/")))
+        };
         let mut last_err = String::new();
-        for (ci, cand) in candidates.iter().enumerate() {
-            let logical = if cand.starts_with('/') { normalize_path(cand) } else { normalize_path(&format!("{}/{}", old, cand)) };
-            let ok = if !physical && std::env::set_current_dir(&logical).is_ok() {
-                Some(logical)
+        for (cand, should_print) in &candidates {
+            let ok = if !physical {
+                if let Some(logical) = logical_normalize(&old, cand) {
+                    match std::env::set_current_dir(&logical) {
+                        Ok(()) => Some(logical),
+                        Err(e) => {
+                            last_err = sys::strerror(e.raw_os_error().unwrap_or(0));
+                            None
+                        }
+                    }
+                } else {
+                    match std::env::set_current_dir(cand) {
+                        Ok(()) => Some(std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| cand.clone())),
+                        Err(e) => {
+                            last_err = sys::strerror(e.raw_os_error().unwrap_or(0));
+                            None
+                        }
+                    }
+                }
             } else {
                 match std::env::set_current_dir(cand) {
                     Ok(()) => Some(std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| cand.clone())),
                     Err(e) => {
-                        if ci == 0 {
-                            last_err = sys::strerror(e.raw_os_error().unwrap_or(0));
-                        }
+                        last_err = sys::strerror(e.raw_os_error().unwrap_or(0));
                         None
                     }
                 }
@@ -1386,7 +1591,7 @@ impl Shell {
                 }
                 let _ = self.set_str("OLDPWD", old);
                 let _ = self.set_str("PWD", newpwd.clone());
-                if print && (ci > 0 || rest.first().map(|s| s.as_str()) == Some("-")) {
+                if *should_print {
                     out!("{}\n", newpwd);
                 }
                 if self.interactive {
@@ -1428,7 +1633,9 @@ impl Shell {
             if a == "-" {
                 self.opts.xtrace = false;
                 self.opts.verbose = false;
-                self.pos_params = args[i + 1..].to_vec();
+                if i + 1 < args.len() {
+                    self.pos_params = args[i + 1..].to_vec();
+                }
                 return Ok(0);
             }
             let on = if a.starts_with('-') {
@@ -1439,41 +1646,40 @@ impl Shell {
                 self.pos_params = args[i..].to_vec();
                 return Ok(0);
             };
-            if &a[1..] == "o" {
-                i += 1;
-                match args.get(i) {
-                    Some(n) => {
-                        if !self.opts.set(n, on) {
-                            sherr!("set: {}: invalid option name", n);
-                            return Ok(2);
-                        }
-                    }
-                    None => {
-                        for n in OPTION_NAMES {
-                            let v = self.opts.get(n).unwrap_or(false);
-                            if on {
-                                out!("{:<16}{}\n", n, if v { "on" } else { "off" });
-                            } else {
-                                out!("set {}o {}\n", if v { '-' } else { '+' }, n);
+            for c in a[1..].chars() {
+                match c {
+                    'o' => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(n) => {
+                                if !self.opts.set(n, on) {
+                                    sherr!("set: {}: invalid option name", n);
+                                    return Ok(2);
+                                }
+                            }
+                            None => {
+                                for n in OPTION_NAMES {
+                                    let v = self.opts.get(n).unwrap_or(false);
+                                    if on {
+                                        out!("{:<16}{}\n", n, if v { "on" } else { "off" });
+                                    } else {
+                                        out!("set {}o {}\n", if v { '-' } else { '+' }, n);
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                for c in a[1..].chars() {
-                    match c {
-                        'e' => self.opts.errexit = on,
-                        'u' => self.opts.nounset = on,
-                        'x' => self.opts.xtrace = on,
-                        'f' => self.opts.noglob = on,
-                        'C' => self.opts.noclobber = on,
-                        'a' => self.opts.allexport = on,
-                        'v' => self.opts.verbose = on,
-                        'h' | 'b' | 'm' | 'B' | 'H' | 'E' | 'T' | 'P' => {}
-                        _ => {
-                            sherr!("set: -{}: invalid option", c);
-                            return Ok(2);
-                        }
+                    'e' => self.opts.errexit = on,
+                    'u' => self.opts.nounset = on,
+                    'x' => self.opts.xtrace = on,
+                    'f' => self.opts.noglob = on,
+                    'C' => self.opts.noclobber = on,
+                    'a' => self.opts.allexport = on,
+                    'v' => self.opts.verbose = on,
+                    'h' | 'b' | 'm' | 'B' | 'H' | 'E' | 'T' | 'P' => {}
+                    _ => {
+                        sherr!("set: -{}: invalid option", c);
+                        return Ok(2);
                     }
                 }
             }
@@ -1484,6 +1690,7 @@ impl Shell {
 
     fn builtin_type(&mut self, cmd: &str, args: &[String]) -> R {
         let mut mode = cmd.to_string();
+        let mut no_func = false;
         let mut names: Vec<String> = Vec::new();
         let mut i = 0;
         if cmd == "command" {
@@ -1514,9 +1721,20 @@ impl Shell {
         while i < args.len() {
             match args[i].as_str() {
                 "-t" if cmd == "type" => mode = "type-t".into(),
-                "-p" | "-P" if cmd == "type" => mode = "type-p".into(),
-                "-a" | "-f" | "-s" | "--" => {}
-                a => names.push(a.to_string()),
+                "-p" if cmd == "type" => mode = "type-p".into(),
+                "-P" if cmd == "type" => mode = "type-P".into(),
+                "-f" if cmd == "type" => no_func = true,
+                "-a" | "-s" => {}
+                "--" => {
+                    names.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
+                a if a.starts_with('-') && a.len() > 1 => {}
+                a => {
+                    names.push(a.to_string());
+                    names.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
             }
             i += 1;
         }
@@ -1524,7 +1742,7 @@ impl Shell {
         for n in names {
             let alias = self.aliases.get(&n).cloned();
             let keyword = crate::parser::RESERVED.contains(&n.as_str());
-            let func = self.funcs.get(&n).cloned();
+            let func = if no_func { None } else { self.funcs.get(&n).cloned() };
             let builtin = is_builtin(&n);
             let path = self.find_command(&n).filter(|p| sys::is_executable(p));
             let line = match mode.as_str() {
@@ -1543,7 +1761,13 @@ impl Shell {
                         None
                     }
                 }
-                "type-p" => path.clone(),
+                "type-p" => {
+                    if alias.is_some() || keyword || func.is_some() || builtin {
+                        continue;
+                    }
+                    path.clone()
+                }
+                "type-P" => path.clone(),
                 "command-v" => {
                     if let Some(a) = &alias {
                         Some(format!("alias {}={}", n, shell_quote(a)))
@@ -1600,11 +1824,7 @@ impl Shell {
     }
 
     fn builtin_trap(&mut self, args: &[String]) -> R {
-        let mut args = args;
-        if !args.is_empty() && args[0] == "--" {
-            args = &args[1..];
-        }
-        if args.is_empty() || args[0] == "-p" {
+        if args.is_empty() {
             let mut v: Vec<_> = self.traps.iter().collect();
             v.sort();
             for (sig, cmd) in v {
@@ -1620,6 +1840,56 @@ impl Shell {
         if args[0] == "-l" {
             let v: Vec<String> = sys::SIGNALS.iter().map(|(n, k)| format!("{}) SIG{}", k, n)).collect();
             out!("{}\n", v.join("\n"));
+            return Ok(0);
+        }
+        if args[0] == "-p" {
+            let mut filter = &args[1..];
+            if filter.first().map(|a| a == "--").unwrap_or(false) {
+                filter = &filter[1..];
+            }
+            if filter.is_empty() {
+                let mut v: Vec<_> = self.traps.iter().collect();
+                v.sort();
+                for (sig, cmd) in v {
+                    let n = match *sig {
+                        0 => "EXIT".to_string(),
+                        ERR_TRAP => "ERR".to_string(),
+                        s => format!("SIG{}", sys::sig_name(s)),
+                    };
+                    out!("trap -- {} {}\n", shell_quote(cmd), n);
+                }
+                return Ok(0);
+            }
+            let mut st = 0;
+            for s in filter {
+                let sig = if s.eq_ignore_ascii_case("ERR") {
+                    ERR_TRAP
+                } else {
+                    match sys::sig_number(s) {
+                        Some(n) => n,
+                        None => {
+                            sherr!("trap: {}: invalid signal specification", s);
+                            st = 1;
+                            continue;
+                        }
+                    }
+                };
+                if let Some(cmd) = self.traps.get(&sig) {
+                    let n = match sig {
+                        0 => "EXIT".to_string(),
+                        ERR_TRAP => "ERR".to_string(),
+                        k => format!("SIG{}", sys::sig_name(k)),
+                    };
+                    out!("trap -- {} {}\n", shell_quote(cmd), n);
+                }
+            }
+            return Ok(st);
+        }
+        let mut args = args;
+        if !args.is_empty() && args[0] == "--" {
+            args = &args[1..];
+        }
+        if args.is_empty() {
             return Ok(0);
         }
         let (action, sigs): (Option<&str>, &[String]) = if args.len() == 1 || args[0] == "-" || args[0].parse::<u32>().is_ok() {
@@ -1675,6 +1945,7 @@ impl Shell {
         let mut prompt = None;
         let mut array = None;
         let mut nchars: Option<usize> = None;
+        let mut ignore_delim = false;
         let mut delim = '\n';
         let mut timeout: Option<f64> = None;
         let mut fd = 0;
@@ -1707,10 +1978,41 @@ impl Shell {
                         'e' => {}
                         'p' => prompt = Some(val),
                         'a' => array = Some(val),
-                        'n' | 'N' => nchars = val.parse().ok(),
+                        'n' => {
+                            ignore_delim = false;
+                            match val.parse::<usize>() {
+                                Ok(n) => nchars = Some(n),
+                                Err(_) => {
+                                    sherr!("read: {}: invalid number", val);
+                                    return Ok(2);
+                                }
+                            }
+                        }
+                        'N' => {
+                            ignore_delim = true;
+                            match val.parse::<usize>() {
+                                Ok(n) => nchars = Some(n),
+                                Err(_) => {
+                                    sherr!("read: {}: invalid number", val);
+                                    return Ok(2);
+                                }
+                            }
+                        }
                         'd' => delim = val.chars().next().unwrap_or('\0'),
-                        't' => timeout = val.parse().ok(),
-                        'u' => fd = val.parse().unwrap_or(0),
+                        't' => match val.parse::<f64>() {
+                            Ok(t) if t.is_finite() && t >= 0.0 => timeout = Some(t),
+                            _ => {
+                                sherr!("read: {}: invalid timeout specification", val);
+                                return Ok(2);
+                            }
+                        },
+                        'u' => match val.parse::<i32>() {
+                            Ok(f) if f >= 0 => fd = f,
+                            _ => {
+                                sherr!("read: {}: invalid file descriptor specification", val);
+                                return Ok(2);
+                            }
+                        },
                         _ => {
                             sherr!("read: -{}: invalid option", c);
                             return Ok(2);
@@ -1744,26 +2046,76 @@ impl Shell {
                 let _ = sys::tcsetattr(fd, sys::TCSANOW, &t);
             }
         }
-        let deadline = timeout.map(|t| std::time::Instant::now() + std::time::Duration::from_secs_f64(t));
+        const MAX_TIMEOUT_SECS: f64 = 3_153_600_000.0; // 100 years
+        let deadline = timeout.and_then(|t| {
+            let dur = std::time::Duration::from_secs_f64(t.min(MAX_TIMEOUT_SECS));
+            std::time::Instant::now().checked_add(dur)
+        });
         let mut bytes: Vec<u8> = Vec::new();
         let mut escaped: Vec<usize> = Vec::new(); // byte offsets of escaped chars
         let mut status = 0;
         let mut flow = None;
-        let mut count = 0;
+        let mut count = 0usize;
+        let mut utf8_rem = 0u8;
         let mut pending_bs = false;
+        let advance_utf8 = |b: u8, count: &mut usize, utf8_rem: &mut u8| {
+            if *utf8_rem > 0 && (b & 0xC0) == 0x80 {
+                *utf8_rem -= 1;
+                if *utf8_rem == 0 {
+                    *count += 1;
+                }
+                return;
+            }
+            if *utf8_rem > 0 {
+                // Previous multi-byte sequence was truncated; count it before starting the new byte.
+                *count += 1;
+                *utf8_rem = 0;
+            }
+            let rem = if b < 0x80 {
+                0
+            } else if (b & 0xE0) == 0xC0 {
+                1
+            } else if (b & 0xF0) == 0xE0 {
+                2
+            } else if (b & 0xF8) == 0xF0 {
+                3
+            } else {
+                0
+            };
+            if rem == 0 {
+                *count += 1;
+            } else {
+                *utf8_rem = rem;
+            }
+        };
         loop {
             if let Some(n) = nchars {
-                if count >= n {
+                if count >= n && utf8_rem == 0 {
                     break;
                 }
             }
             if let Some(d) = deadline {
                 let now = std::time::Instant::now();
-                let ms = if d > now { (d - now).as_millis() as i32 } else { 0 };
+                let ms = if d > now {
+                    (d - now).as_millis().min(i32::MAX as u128) as i32
+                } else {
+                    0
+                };
                 let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                 let r = unsafe { libc::poll(&mut pfd, 1, ms) };
                 if r == 0 {
                     status = 142;
+                    break;
+                }
+                if r < 0 {
+                    if sys::errno() == sys::EINTR {
+                        if let Err(f) = self.check_signals() {
+                            flow = Some(f);
+                            break;
+                        }
+                        continue;
+                    }
+                    status = 1;
                     break;
                 }
             }
@@ -1771,27 +2123,23 @@ impl Shell {
                 Ok(Some(b)) => {
                     if pending_bs {
                         pending_bs = false;
-                        if b == b'\n' {
+                        if b == b'\n' && !ignore_delim {
                             continue;
                         }
                         escaped.push(bytes.len());
                         bytes.push(b);
-                        if b & 0xC0 != 0x80 {
-                            count += 1;
-                        }
+                        advance_utf8(b, &mut count, &mut utf8_rem);
                         continue;
                     }
                     if b == b'\\' && !raw {
                         pending_bs = true;
                         continue;
                     }
-                    if (b as char) == delim && b < 0x80 {
+                    if !ignore_delim && (b as char) == delim && b < 0x80 {
                         break;
                     }
                     bytes.push(b);
-                    if b & 0xC0 != 0x80 {
-                        count += 1;
-                    }
+                    advance_utf8(b, &mut count, &mut utf8_rem);
                 }
                 Ok(None) => {
                     status = 1;
@@ -1867,6 +2215,20 @@ impl Shell {
                     let mut end = chars.len();
                     while end > pos && is_sep(chars[end - 1]) && is_ws(chars[end - 1].0) {
                         end -= 1;
+                    }
+                    // Strip a single trailing non-whitespace IFS delimiter when no further fields follow.
+                    if end > pos && is_sep(chars[end - 1]) && !is_ws(chars[end - 1].0) {
+                        let mut first_sep = pos;
+                        while first_sep < end && !is_sep(chars[first_sep]) {
+                            first_sep += 1;
+                        }
+                        let mut scan = first_sep;
+                        while scan < end - 1 && is_sep(chars[scan]) && is_ws(chars[scan].0) {
+                            scan += 1;
+                        }
+                        if scan == end - 1 {
+                            end = first_sep;
+                        }
                     }
                     collect(&chars[pos..end])
                 } else {
@@ -2002,17 +2364,29 @@ impl Shell {
         self.jobs.iter().position(|j| j.text.starts_with(body))
     }
 
-    fn wait_job_blocking(&mut self, idx: usize) -> Result<i32, Flow> {
-        let pids: Vec<i32> = self.jobs[idx].procs.iter().filter(|p| p.status.is_none()).map(|p| p.pid).collect();
+    fn wait_job_blocking(&mut self, job_id: usize) -> Result<(i32, bool), Flow> {
+        let pids: Vec<i32> = match self.jobs.iter().find(|j| j.id == job_id) {
+            Some(j) => j.procs.iter().filter(|p| p.status.is_none()).map(|p| p.pid).collect(),
+            None => return Ok((127, false)),
+        };
         for pid in pids {
             loop {
                 let mut st = 0;
                 let r = unsafe { libc::waitpid(pid, &mut st, 0) };
                 if r < 0 {
                     if sys::errno() == sys::EINTR {
+                        let trapped_sig = self
+                            .traps
+                            .keys()
+                            .copied()
+                            .find(|&s| {
+                                s > 0
+                                    && (s as usize) < sys::PENDING.len()
+                                    && sys::PENDING[s as usize].load(std::sync::atomic::Ordering::Relaxed)
+                            });
                         self.check_signals()?;
-                        if self.traps.keys().any(|k| *k > 0) {
-                            return Ok(129);
+                        if let Some(sig) = trapped_sig {
+                            return Ok((128 + sig, true));
                         }
                         continue;
                     }
@@ -2023,40 +2397,55 @@ impl Shell {
                     sys::WaitStatus::Signaled(s) => 128 + s,
                     _ => continue,
                 };
-                for p in &mut self.jobs[idx].procs {
-                    if p.pid == pid {
-                        p.status = Some(code);
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+                    for p in &mut j.procs {
+                        if p.pid == pid {
+                            p.status = Some(code);
+                        }
                     }
                 }
                 break;
             }
         }
-        for p in &mut self.jobs[idx].procs {
-            if p.status.is_none() {
-                p.status = Some(127);
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+            for p in &mut j.procs {
+                if p.status.is_none() {
+                    p.status = Some(127);
+                }
             }
+            Ok((j.status(), false))
+        } else {
+            Ok((0, false))
         }
-        Ok(self.jobs[idx].status())
     }
 
     fn builtin_wait(&mut self, args: &[String]) -> R {
         if args.is_empty() {
-            for i in 0..self.jobs.len() {
-                let st = self.wait_job_blocking(i)?;
-                if st == 129 && !self.jobs[i].done() {
+            let ids: Vec<usize> = self.jobs.iter().map(|j| j.id).collect();
+            for id in ids {
+                let (st, interrupted) = self.wait_job_blocking(id)?;
+                if interrupted {
+                    self.jobs.retain(|j| !j.done());
                     return Ok(st);
                 }
             }
-            self.jobs.clear();
+            self.jobs.retain(|j| !j.done());
             return Ok(0);
         }
         let mut st = 0;
         for a in args {
             match self.find_job(Some(a)) {
                 Some(i) => {
-                    st = self.wait_job_blocking(i)?;
-                    if self.jobs[i].done() {
-                        self.jobs.remove(i);
+                    let id = self.jobs[i].id;
+                    let (code, interrupted) = self.wait_job_blocking(id)?;
+                    st = code;
+                    if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+                        if self.jobs[pos].done() {
+                            self.jobs.remove(pos);
+                        }
+                    }
+                    if interrupted {
+                        return Ok(st);
                     }
                 }
                 None => {
@@ -2079,9 +2468,16 @@ impl Shell {
         if let Some(a) = args.first() {
             if a == "-l" || a == "-L" {
                 match args.get(1) {
-                    Some(n) => {
-                        let n: i32 = n.parse().unwrap_or(0);
-                        out!("{}\n", sys::sig_name(if n > 128 { n - 128 } else { n }));
+                    Some(spec) => {
+                        if let Ok(n) = spec.parse::<i32>() {
+                            let s = if n > 128 { n - 128 } else { n };
+                            out!("{}\n", sys::sig_name(s));
+                        } else if let Some(n) = sys::sig_number(spec) {
+                            out!("{}\n", n);
+                        } else {
+                            sherr!("kill: {}: invalid signal specification", spec);
+                            return Ok(1);
+                        }
                     }
                     None => {
                         let v: Vec<String> = sys::SIGNALS.iter().map(|(n, _)| n.to_string()).collect();
@@ -2111,6 +2507,9 @@ impl Shell {
                 }
                 i = 1;
             }
+        }
+        if args.get(i).map(|s| s == "--").unwrap_or(false) {
+            i += 1;
         }
         if i >= args.len() {
             sherr!("kill: usage: kill [-s sigspec | -sigspec] pid | %job ...");
@@ -2165,6 +2564,7 @@ impl Shell {
         for a in args {
             match a.as_str() {
                 "-c" | "--clear" => {
+                    self.async_rt.quiesce();
                     self.history.clear();
                     return Ok(0);
                 }
@@ -2399,14 +2799,26 @@ impl Shell {
                 for p in inputs {
                     match sub {
                         "basename" => {
-                            out!("{}\n", p.rsplit('/').next().unwrap_or("").trim_end_matches('/'));
+                            let t = p.trim_end_matches('/');
+                            let b = if t.is_empty() {
+                                if p.is_empty() { "" } else { "/" }
+                            } else {
+                                t.rsplit('/').next().unwrap_or("")
+                            };
+                            out!("{}\n", b);
                         }
                         "dirname" => {
                             let t = p.trim_end_matches('/');
-                            match t.rfind('/') {
-                                Some(i) if i > 0 => { out!("{}\n", &t[..i]); }
-                                _ => { out!(".\n"); }
-                            }
+                            let d = if t.is_empty() {
+                                if p.starts_with('/') { "/" } else { "." }
+                            } else {
+                                match t.rfind('/') {
+                                    Some(0) => "/",
+                                    Some(i) => &t[..i],
+                                    None => ".",
+                                }
+                            };
+                            out!("{}\n", d);
                         }
                         "extension" => {
                             let base = p.rsplit('/').next().unwrap_or("");
@@ -2638,7 +3050,7 @@ impl Shell {
                 };
                 for s in inputs {
                     let parts: Vec<String> = if sep.is_empty() {
-                        s.chars().map(|_| String::new()).collect()
+                        s.chars().map(|c| c.to_string()).collect()
                     } else {
                         s.split(sep).map(|x| x.to_string()).collect()
                     };
@@ -2722,13 +3134,14 @@ impl Shell {
                 } else {
                     rest.to_vec()
                 };
-                // simple glob match
+                let mut matched = false;
                 for s in inputs {
                     if crate::glob::matches(&pat, &s) {
                         out!("{}\n", s);
+                        matched = true;
                     }
                 }
-                Ok(0)
+                Ok(if matched { 0 } else { 1 })
             }
             "collect" => {
                 let rest = &args[1..];
@@ -2772,8 +3185,16 @@ impl Shell {
         let mut all = false;
         let mut chosen: Option<char> = None;
         let mut value: Option<String> = None;
-        for a in args {
-            if a.starts_with('-') && a.len() > 1 && a != "--" {
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--" {
+                if let Some(v) = args.get(i + 1) {
+                    value = Some(v.clone());
+                }
+                break;
+            }
+            if a.starts_with('-') && a.len() > 1 {
                 for c in a[1..].chars() {
                     match c {
                         'H' => hard_flag = true,
@@ -2786,6 +3207,7 @@ impl Shell {
             } else {
                 value = Some(a.clone());
             }
+            i += 1;
         }
         let hard = if hard_flag && !soft_flag { true } else { hard_flag };
         let soft = if !hard_flag && !soft_flag { true } else { soft_flag };
@@ -2797,7 +3219,8 @@ impl Shell {
                 if r.res < 0 { continue; }
                 if let Some(rl) = sys::getrlimit(r.res as _) {
                     let fmt = |x: libc::rlim_t| if x == sys::RLIM_INFINITY { "unlimited".to_string() } else { x.to_string() };
-                    out!("{:<24} {}\n", r.name, fmt(rl.rlim_cur));
+                    let v = if hard_flag && !soft_flag { rl.rlim_max } else { rl.rlim_cur };
+                    out!("{:<24} {}\n", r.name, fmt(v));
                 }
             }
             return Ok(0);

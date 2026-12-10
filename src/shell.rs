@@ -234,6 +234,8 @@ pub(crate) struct GitCache {
     /// Precomputed `<cwd>/.git`, used to invalidate the negative cache without
     /// allocating a `PathBuf` on every prompt.
     pub(crate) dot_git: Rc<str>,
+    /// True while an async git lookup is in flight for this placeholder entry.
+    pub(crate) pending: bool,
 }
 
 /// Cached branch name, keyed by the resolved `HEAD` path and its metadata.
@@ -338,6 +340,9 @@ pub struct Shell {
     pub async_rt: crate::async_rt::AsyncRuntime,
     /// Set when `NASH_NO_JIT=1` is present in the environment.
     pub jit_disabled: bool,
+    /// Stack of active saved redirection frames `(target_fd, saved_fd)` so inner
+    /// redirections can relocate colliding saved descriptors before touching FDs >= 10.
+    pub saved_redirs_stack: Vec<Vec<(i32, i32)>>,
 }
 
 impl Shell {
@@ -412,6 +417,7 @@ impl Shell {
             env_dirty: true,
             async_rt: crate::async_rt::AsyncRuntime::new(),
             jit_disabled,
+            saved_redirs_stack: Vec::new(),
         };
         let host = sys::hostname();
         sh.hostname = host.clone();
@@ -530,8 +536,17 @@ impl Shell {
                 "LINENO" => return Some(self.lineno.to_string()),
                 "FUNCNAME" => return self.func_names.last().cloned(),
                 "USER" => {
-                    if let Some(u) = self.user_name.as_ref() {
-                        return Some(u.clone());
+                    if let Some(v) = self.var("USER") {
+                        return match &v.val {
+                            Val::Int(n) => Some(n.to_string()),
+                            Val::Str(s) => Some(s.clone()),
+                            Val::Arr(a) => a.first().cloned(),
+                            Val::Map(m) => m.iter().find(|(k, _)| k == "0").map(|(_, v)| v.clone()),
+                            Val::Unset => None,
+                        };
+                    }
+                    if self.user_name.is_some() {
+                        return None;
                     }
                     let u = sys::current_user().0;
                     self.user_name = Some(u.clone());
@@ -571,10 +586,10 @@ impl Shell {
     /// or `None` if the variable does not exist or is not currently a `Val::Int`.
     #[inline]
     pub fn add_i64_in_place(&mut self, name: &str, delta: i64) -> Option<Result<(i64, i64), String>> {
-        if matches!(name.as_bytes().first(), Some(b'R' | b'S' | b'E' | b'L' | b'F' | b'U' | b'I' | b'P' | b'H'))
+        if matches!(name.as_bytes().first(), Some(b'R' | b'S' | b'E' | b'L' | b'F' | b'U' | b'I' | b'P' | b'H' | b'O'))
             && matches!(
                 name,
-                "RANDOM" | "SECONDS" | "EPOCHSECONDS" | "EPOCHREALTIME" | "LINENO" | "FUNCNAME" | "USER"
+                "RANDOM" | "SECONDS" | "EPOCHSECONDS" | "EPOCHREALTIME" | "LINENO" | "FUNCNAME" | "USER" | "OPTIND"
                 | "IFS" | "PATH" | "PS1" | "RPROMPT" | "RPS1" | "PWD" | "HOME" | "LC_ALL" | "LC_CTYPE" | "LANG"
             )
         {
@@ -604,7 +619,23 @@ impl Shell {
         }
     }
 
+    #[inline]
+    fn coerce_special_val(name: &str, val: Val) -> Val {
+        if let Val::Int(n) = val {
+            if matches!(name.as_bytes().first(), Some(b'I' | b'P' | b'R' | b'H' | b'L'))
+                && matches!(
+                    name,
+                    "IFS" | "PATH" | "PS1" | "RPROMPT" | "RPS1" | "PWD" | "HOME" | "LC_ALL" | "LC_CTYPE" | "LANG"
+                )
+            {
+                return Val::Str(n.to_string());
+            }
+        }
+        val
+    }
+
     pub fn set(&mut self, name: &str, val: Val) -> Result<(), String> {
+        let val = Self::coerce_special_val(name, val);
         let idx = self.scope_of(name).unwrap_or(0);
         let allexport = self.opts.allexport;
         match self.scopes[idx].get_mut(name) {
@@ -629,6 +660,9 @@ impl Shell {
         }
         if name == "PATH" {
             self.hash.clear();
+        }
+        if name == "OPTIND" {
+            self.getopts_off = 0;
         }
         if is_locale_var(name) {
             self.prompt_utf8 = None;
@@ -672,11 +706,15 @@ impl Shell {
             }
             self.scopes[idx].insert(name.to_string(), Var { val: Val::Int(val), exported: allexport, readonly: false });
         }
+        if name == "OPTIND" {
+            self.getopts_off = 0;
+        }
         Ok(())
     }
 
     /// Create (or overwrite) a variable in the innermost scope.
     pub fn set_local(&mut self, name: &str, val: Val) -> Result<(), String> {
+        let val = Self::coerce_special_val(name, val);
         let top = self.scopes.len() - 1;
         match self.scopes[top].get_mut(name) {
             Some(v) => {
@@ -691,6 +729,12 @@ impl Shell {
             None => {
                 self.scopes[top].insert(name.to_string(), Var { val, exported: false, readonly: false });
             }
+        }
+        if name == "PATH" {
+            self.hash.clear();
+        }
+        if name == "OPTIND" {
+            self.getopts_off = 0;
         }
         if is_locale_var(name) {
             self.prompt_utf8 = None;
@@ -711,6 +755,12 @@ impl Shell {
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<(), String> {
+        if name == "USER" && self.user_name.is_none() {
+            self.user_name = Some(String::new());
+        }
+        if name == "OPTIND" {
+            self.getopts_off = 0;
+        }
         if let Some(idx) = self.scope_of(name) {
             if self.scopes[idx][name].readonly {
                 return Err(format!("{}: cannot unset: readonly variable", name));
@@ -773,6 +823,17 @@ impl Shell {
         &self.env_cache_ptrs
     }
 
+    pub fn pop_scope(&mut self) {
+        if let Some(scope) = self.scopes.pop() {
+            if scope.contains_key("PATH") {
+                self.hash.clear();
+            }
+            if scope.keys().any(|k| is_locale_var(k)) {
+                self.prompt_utf8 = None;
+            }
+        }
+    }
+
     pub fn environ(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for s in &self.scopes {
@@ -784,10 +845,9 @@ impl Shell {
                     Val::Int(n) if v.exported => {
                         map.insert(k.clone(), n.to_string());
                     }
-                    Val::Unset => {
+                    _ => {
                         map.remove(k);
                     }
-                    _ => {}
                 }
             }
         }
@@ -843,6 +903,9 @@ impl Shell {
             return Some(p.clone());
         }
         let path = self.get("PATH").unwrap_or_default();
+        if path.is_empty() {
+            return None;
+        }
         for dir in path.split(':') {
             let full = if dir.is_empty() { name.to_string() } else { format!("{}/{}", dir.trim_end_matches('/'), name) };
             if sys::is_executable(&full) {
@@ -1034,6 +1097,9 @@ impl Shell {
 /// Scan all directories in `path` (colon-separated) in parallel across worker
 /// threads and return a sorted, deduplicated list of entry names.
 pub fn scan_path_commands(path: &str) -> Vec<String> {
+    if path.is_empty() {
+        return Vec::new();
+    }
     let dirs: Vec<&str> = path
         .split(':')
         .map(|d| if d.is_empty() { "." } else { d })

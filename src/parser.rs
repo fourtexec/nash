@@ -33,7 +33,8 @@ pub struct Parser {
     pub aliases: Rc<HashMap<String, String>>,
     pub interactive: bool,
     pending: Vec<PendingHere>,
-    alias_guard: Vec<String>,
+    alias_guard: Vec<(String, usize)>,
+    alias_count: usize,
     extra_stop: Option<char>,
     regex_mode: bool,
     line_cache: (usize, usize),
@@ -76,6 +77,7 @@ impl Parser {
             interactive: false,
             pending: Vec::new(),
             alias_guard: Vec::new(),
+            alias_count: 0,
             extra_stop: None,
             regex_mode: false,
             line_cache: (0, 1),
@@ -644,10 +646,20 @@ impl Parser {
             self.pos += 2;
             let mut length = false;
             let mut indirect = false;
-            if self.peek_byte() == Some(b'#') && !matches!(self.peek_byte_at(1), Some(b'}') | None) {
+            let is_prefix_target = |next: Option<u8>, after: Option<u8>| -> bool {
+                match next {
+                    Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit() => true,
+                    Some(b'@' | b'*' | b'#' | b'$' | b'!') => true,
+                    // `${#-}` and `${#?}` are lengths of `$-`/`$?` when immediately closed;
+                    // `${#-0}` or `${#?err}` apply `-`/`?` operators to `$#`.
+                    Some(b'-' | b'?') => after == Some(b'}'),
+                    _ => false,
+                }
+            };
+            if self.peek_byte() == Some(b'#') && is_prefix_target(self.peek_byte_at(1), self.peek_byte_at(2)) {
                 length = true;
                 self.pos += 1;
-            } else if self.peek_byte() == Some(b'!') && !matches!(self.peek_byte_at(1), Some(b'}') | None) {
+            } else if self.peek_byte() == Some(b'!') && is_prefix_target(self.peek_byte_at(1), self.peek_byte_at(2)) {
                 indirect = true;
                 self.pos += 1;
             }
@@ -747,7 +759,7 @@ impl Parser {
                         if long {
                             self.pos += 1;
                         }
-                        let w = self.parse_brace_word(false, false, false)?;
+                        let w = self.parse_brace_word(in_dq, false, false)?;
                         op = if c == b'#' { ParamOp::TrimPrefix(long, w) } else { ParamOp::TrimSuffix(long, w) };
                     }
                     b'/' => {
@@ -767,7 +779,7 @@ impl Parser {
                             }
                             _ => '/',
                         };
-                        let pat = self.parse_brace_word(false, true, false)?;
+                        let pat = self.parse_brace_word(in_dq, true, false)?;
                         let rep = if self.peek_byte() == Some(b'/') {
                             self.pos += 1;
                             self.parse_brace_word(in_dq, false, in_dq)?
@@ -885,6 +897,7 @@ impl Parser {
         let mut parts: Word = Vec::new();
         let mut lit = String::new();
         let start = self.pos;
+        let mut regex_parens = 0usize;
         macro_rules! flush {
             () => {
                 if !lit.is_empty() {
@@ -902,7 +915,21 @@ impl Parser {
             }
             match c {
                 ' ' | '\t' | '\n' => break,
-                ';' | '&' | '|' | ')' | '(' | '<' | '>' if self.regex_mode => {
+                '(' if self.regex_mode => {
+                    regex_parens += 1;
+                    lit.push('(');
+                    self.pos += 1;
+                }
+                ')' if self.regex_mode => {
+                    if regex_parens > 0 {
+                        regex_parens -= 1;
+                        lit.push(')');
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                ';' | '&' | '|' | '<' | '>' if self.regex_mode => {
                     lit.push(c);
                     self.pos += 1;
                 }
@@ -960,7 +987,12 @@ impl Parser {
                         None => lit.push('$'),
                     }
                 }
-                '~' if self.pos == start || (assign && parts.iter().all(|p| matches!(p, WordPart::Lit(_))) && (lit.ends_with(':') || (lit.is_empty() && parts.is_empty()))) => {
+                '~' if self.pos == start
+                    || (assign
+                        && (lit.ends_with(':')
+                            || (lit.is_empty()
+                                && matches!(parts.last(), Some(WordPart::Lit(s)) if s.ends_with(':'))))) =>
+                {
                     let bytes = self.bytes();
                     let mut i = self.pos + 1;
                     while i < bytes.len() {
@@ -997,10 +1029,10 @@ impl Parser {
                         if b < 0x80 {
                             if matches!(
                                 b,
-                                b' ' | b'\t' | b'\n' | b'\\' | b'\'' | b'"' | b'`' | b'$' | b'~'
+                                b' ' | b'\t' | b'\n' | b'\\' | b'\'' | b'"' | b'`' | b'$' | b'~' | b'(' | b')'
                             ) || stop_b == Some(b)
                                 || (!regex_mode
-                                    && matches!(b, b';' | b'&' | b'|' | b')' | b'(' | b'<' | b'>'))
+                                    && matches!(b, b';' | b'&' | b'|' | b'<' | b'>'))
                             {
                                 break;
                             }
@@ -1020,6 +1052,80 @@ impl Parser {
         }
         flush!();
         Ok(parts)
+    }
+
+    /// Read a here-doc delimiter word with quote removal only (no `$`, `` ` ``, or `~` expansion).
+    fn read_heredoc_delim(&mut self) -> PR<(String, bool, bool)> {
+        let mut delim = String::new();
+        let mut quoted = false;
+        let mut saw_any = false;
+        loop {
+            let Some(c) = self.peek() else { break };
+            if Some(c) == self.extra_stop {
+                break;
+            }
+            match c {
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' => break,
+                '\\' => {
+                    saw_any = true;
+                    self.pos += 1;
+                    match self.peek() {
+                        None => delim.push('\\'),
+                        Some('\n') => self.pos += 1,
+                        Some(n) => {
+                            quoted = true;
+                            delim.push(n);
+                            self.pos += n.len_utf8();
+                        }
+                    }
+                }
+                '\'' => {
+                    saw_any = true;
+                    quoted = true;
+                    delim.push_str(&self.read_squote()?);
+                }
+                '"' => {
+                    saw_any = true;
+                    quoted = true;
+                    self.pos += 1;
+                    loop {
+                        match self.peek() {
+                            None => return self.err("unterminated double quote"),
+                            Some('"') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            Some('\\') => {
+                                self.pos += 1;
+                                match self.peek() {
+                                    None => return self.err("unterminated double quote"),
+                                    Some('\n') => self.pos += 1,
+                                    Some(n @ ('"' | '\\')) => {
+                                        delim.push(n);
+                                        self.pos += 1;
+                                    }
+                                    Some(n) => {
+                                        delim.push('\\');
+                                        delim.push(n);
+                                        self.pos += n.len_utf8();
+                                    }
+                                }
+                            }
+                            Some(ch) => {
+                                delim.push(ch);
+                                self.pos += ch.len_utf8();
+                            }
+                        }
+                    }
+                }
+                ch => {
+                    saw_any = true;
+                    delim.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Ok((delim, quoted, saw_any))
     }
 
     // ---------- redirections ----------
@@ -1084,33 +1190,18 @@ impl Parser {
             return Ok(None);
         };
         self.skip_ws();
-        let target = self.parse_word()?;
-        if target.is_empty() {
-            return self.unexpected();
-        }
         if let Some(strip) = heredoc {
-            let mut delim = String::new();
-            let mut quoted = false;
-            fn flat(parts: &[WordPart], out: &mut String, quoted: &mut bool) {
-                for p in parts {
-                    match p {
-                        WordPart::Lit(s) => out.push_str(s),
-                        WordPart::Quoted(s) => {
-                            *quoted = true;
-                            out.push_str(s)
-                        }
-                        WordPart::DQuote(inner) => {
-                            *quoted = true;
-                            flat(inner, out, quoted)
-                        }
-                        _ => {}
-                    }
-                }
+            let (delim, quoted, saw_any) = self.read_heredoc_delim()?;
+            if !saw_any {
+                return self.unexpected();
             }
-            flat(&target, &mut delim, &mut quoted);
             let body = Rc::new(RefCell::new(Vec::new()));
             self.pending.push(PendingHere { delim, strip, quoted, body: body.clone() });
             return Ok(Some(Redir { fd, kind: RedirKind::HereDoc(body), target: Vec::new() }));
+        }
+        let target = self.parse_word()?;
+        if target.is_empty() {
+            return self.unexpected();
         }
         Ok(Some(Redir { fd, kind, target }))
     }
@@ -1128,6 +1219,10 @@ impl Parser {
 
     /// Parse the next complete command (one logical line). `None` at end of input.
     pub fn parse_program_command(&mut self) -> PR<Option<Cmd>> {
+        self.alias_guard.retain(|(_, end)| *end > self.pos);
+        if self.alias_guard.is_empty() {
+            self.alias_count = 0;
+        }
         self.skip_newlines()?;
         if self.at_end() {
             return Ok(None);
@@ -1737,8 +1832,6 @@ impl Parser {
         let line = self.line();
         let mut sc = SimpleCmd { assigns: Vec::new(), words: Vec::new(), redirs: Vec::new(), line };
         let mut decl = false;
-        let mut alias_count = 0usize;
-        self.alias_guard.clear();
         loop {
             self.skip_ws();
             if let Some(r) = self.parse_redir()? {
@@ -1761,23 +1854,33 @@ impl Parser {
                 }
             }
             if sc.words.is_empty() && !self.aliases.is_empty() {
+                self.alias_guard.retain(|(_, end)| *end > self.pos);
                 let tok_str = self.peek_token();
-                if !self.alias_guard.iter().any(|g| g == tok_str) {
+                if !self.alias_guard.iter().any(|(g, _)| g == tok_str) {
                     if let Some(val) = self.aliases.get(tok_str).cloned() {
-                        alias_count += 1;
-                        if alias_count > MAX_ALIAS_EXPANSIONS {
+                        let tok = tok_str.to_string();
+                        self.alias_count += 1;
+                        if self.alias_count > MAX_ALIAS_EXPANSIONS {
                             return Err(ParseError {
                                 msg: "alias expansion limit exceeded".to_string(),
                                 incomplete: false,
                                 line: self.line(),
                             });
                         }
-                        let tok = tok_str.to_string();
-                        self.src.replace_range(self.pos..self.pos + tok.len(), &val);
-                        if self.line_cache.0 > self.pos {
+                        let tok_len = tok.len();
+                        let val_len = val.len();
+                        let replace_pos = self.pos;
+                        self.src.replace_range(replace_pos..replace_pos + tok_len, &val);
+                        let delta = val_len as isize - tok_len as isize;
+                        for (_, end) in &mut self.alias_guard {
+                            if *end > replace_pos {
+                                *end = (*end as isize + delta).max(0) as usize;
+                            }
+                        }
+                        if self.line_cache.0 > replace_pos {
                             self.line_cache = (0, 1);
                         }
-                        self.alias_guard.push(tok);
+                        self.alias_guard.push((tok, replace_pos + val_len));
                         // an alias may expand to a compound command or reserved word
                         self.skip_ws();
                         let t = self.peek_token();
@@ -1872,6 +1975,7 @@ impl Parser {
     }
 
     fn cond_primary(&mut self) -> PR<CondExpr> {
+        const OPS: &[&str] = &["==", "=", "!=", "=~", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
         self.cond_ws();
         if self.starts("]]") || self.at_end() {
             return self.err("unexpected end of conditional expression");
@@ -1884,7 +1988,12 @@ impl Parser {
             let b = s.as_bytes();
             if b.len() == 2 && b[0] == b'-' && b"abcdefghknoprstuvwxzGLNOS".contains(&b[1]) {
                 self.cond_ws();
-                if !self.starts("]]") {
+                let next_is_delim_or_binop = self.starts("]]")
+                    || self.starts("&&")
+                    || self.starts("||")
+                    || matches!(self.peek_byte(), None | Some(b')' | b'<' | b'>'))
+                    || OPS.contains(&self.peek_token());
+                if !next_is_delim_or_binop {
                     let a = self.parse_word()?;
                     if a.is_empty() {
                         return self.unexpected();
@@ -1903,7 +2012,6 @@ impl Parser {
             c.to_string()
         } else {
             let t = self.peek_token();
-            const OPS: &[&str] = &["==", "=", "!=", "=~", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
             if !OPS.contains(&t) {
                 let found = t.to_string();
                 return self.err(&format!("conditional binary operator expected, found `{}'", found));

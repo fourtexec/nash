@@ -3,7 +3,7 @@
 const MAX_EXTGLOB_DEPTH: u32 = 64;
 const MAX_GLOB_DEPTH: usize = 128;
 const MAX_GLOB_RESULTS: usize = 100_000;
-const MAX_MEMO_CELLS: usize = 4_000_000;
+const MAX_MATCH_WORK: usize = 10_000_000;
 
 #[derive(Clone)]
 enum Tok {
@@ -14,12 +14,44 @@ enum Tok {
     Ext(char, Vec<Vec<Tok>>),
 }
 
+fn skip_bracket(p: &[char], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if j < p.len() && (p[j] == '!' || p[j] == '^') {
+        j += 1;
+    }
+    let mut first = true;
+    while j < p.len() {
+        let c = p[j];
+        if c == ']' && !first {
+            return Some(j);
+        }
+        first = false;
+        if c == '[' && j + 1 < p.len() && p[j + 1] == ':' {
+            if let Some(end) = (j + 2..p.len().saturating_sub(1)).find(|&k| p[k] == ':' && p[k + 1] == ']') {
+                j = end + 2;
+                continue;
+            }
+        }
+        if c == '\\' && j + 1 < p.len() {
+            j += 2;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
 fn find_close(p: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut i = open + 1;
     while i < p.len() {
         match p[i] {
             '\\' => i += 1,
+            '[' => {
+                if let Some(end) = skip_bracket(p, i) {
+                    i = end;
+                }
+            }
             '(' => depth += 1,
             ')' => {
                 if depth == 0 {
@@ -36,14 +68,19 @@ fn find_close(p: &[char], open: usize) -> Option<usize> {
 
 fn split_alts(p: &[char]) -> Vec<&[char]> {
     let mut out = Vec::new();
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut start = 0;
     let mut i = 0;
     while i < p.len() {
         match p[i] {
             '\\' => i += 1,
+            '[' => {
+                if let Some(end) = skip_bracket(p, i) {
+                    i = end;
+                }
+            }
             '(' => depth += 1,
-            ')' => depth -= 1,
+            ')' => depth = depth.saturating_sub(1),
             '|' if depth == 0 => {
                 out.push(&p[start..i]);
                 start = i + 1;
@@ -217,57 +254,256 @@ fn match_no_ext(t: &[Tok], s: &[char]) -> bool {
     ti == t.len()
 }
 
-/// Memoized matcher for patterns that contain `Tok::Ext`.
-fn m_memo(t: &[Tok], s: &[char], ti: usize, si: usize, memo: &mut [u8]) -> bool {
-    let stride = s.len() + 1;
-    let idx = ti * stride + si;
-    if !memo.is_empty() {
-        let cached = memo[idx];
-        if cached != 0 {
-            return cached == 2;
-        }
+#[inline]
+fn is_fixed_len(t: &[Tok]) -> bool {
+    t.iter().all(|tok| !matches!(tok, Tok::Star | Tok::Ext(_, _)))
+}
+
+/// Returns `true` if `t` (known fixed-length) matches `s[..t.len()]`.
+#[inline]
+fn match_fixed_prefix(t: &[Tok], s: &[char]) -> bool {
+    if s.len() < t.len() {
+        return false;
     }
-    let res = match t.get(ti) {
-        None => si == s.len(),
-        Some(Tok::Star) => {
-            if ti + 1 == t.len() {
-                true
-            } else {
-                // Star can consume 0 chars (advance ti) or 1+ chars (advance si)
-                m_memo(t, s, ti + 1, si, memo) || (si < s.len() && m_memo(t, s, ti, si + 1, memo))
+    t.iter().zip(s.iter()).all(|(tok, &c)| match_one_tok(tok, c))
+}
+
+/// Forward NFA simulation computing all prefix lengths `k in 0..=s.len()` matched by `t`.
+/// Stack depth is bounded solely by extglob nesting depth (`MAX_EXTGLOB_DEPTH`), never by
+/// input length, and total work is bounded by `budget`.
+fn nfa_prefix_ends(t: &[Tok], s: &[char], budget: &mut usize) -> Option<Vec<bool>> {
+    let n = s.len();
+    let mut cur = vec![false; n + 1];
+    cur[0] = true;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+
+    for tok in t {
+        if lo > hi {
+            return Some(cur);
+        }
+        match tok {
+            Tok::Star => {
+                if *budget < (n - lo + 1) {
+                    return None;
+                }
+                *budget -= n - lo + 1;
+                for c in &mut cur[lo..=n] {
+                    *c = true;
+                }
+                hi = n;
+            }
+            Tok::Ext(kind, alts) => {
+                let mut next = if *kind == '?' || *kind == '*' { cur.clone() } else { vec![false; n + 1] };
+                let all_fixed = alts.iter().all(|a| is_fixed_len(a));
+                match *kind {
+                    '@' | '?' => {
+                        for i in lo..=hi {
+                            if !cur[i] {
+                                continue;
+                            }
+                            let rem = &s[i..];
+                            if all_fixed {
+                                if *budget < alts.len().max(1) {
+                                    return None;
+                                }
+                                *budget -= alts.len().max(1);
+                                for a in alts {
+                                    if match_fixed_prefix(a, rem) {
+                                        next[i + a.len()] = true;
+                                    }
+                                }
+                            } else {
+                                for a in alts {
+                                    if is_fixed_len(a) {
+                                        if *budget == 0 {
+                                            return None;
+                                        }
+                                        *budget -= 1;
+                                        if match_fixed_prefix(a, rem) {
+                                            next[i + a.len()] = true;
+                                        }
+                                    } else {
+                                        let ends = nfa_prefix_ends(a, rem, budget)?;
+                                        for (k, &ok) in ends.iter().enumerate() {
+                                            if ok {
+                                                next[i + k] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    '*' => {
+                        for i in lo..=n {
+                            if !next[i] {
+                                continue;
+                            }
+                            let rem = &s[i..];
+                            if all_fixed {
+                                if *budget < alts.len().max(1) {
+                                    return None;
+                                }
+                                *budget -= alts.len().max(1);
+                                for a in alts {
+                                    if !a.is_empty() && match_fixed_prefix(a, rem) {
+                                        next[i + a.len()] = true;
+                                    }
+                                }
+                            } else {
+                                for a in alts {
+                                    if is_fixed_len(a) {
+                                        if *budget == 0 {
+                                            return None;
+                                        }
+                                        *budget -= 1;
+                                        if !a.is_empty() && match_fixed_prefix(a, rem) {
+                                            next[i + a.len()] = true;
+                                        }
+                                    } else {
+                                        let ends = nfa_prefix_ends(a, rem, budget)?;
+                                        for (k, &ok) in ends.iter().enumerate().skip(1) {
+                                            if ok {
+                                                next[i + k] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    '+' => {
+                        for i in lo..=n {
+                            if !cur[i] && !next[i] {
+                                continue;
+                            }
+                            let rem = &s[i..];
+                            let allow_empty = cur[i];
+                            if all_fixed {
+                                if *budget < alts.len().max(1) {
+                                    return None;
+                                }
+                                *budget -= alts.len().max(1);
+                                for a in alts {
+                                    if (allow_empty || !a.is_empty()) && match_fixed_prefix(a, rem) {
+                                        next[i + a.len()] = true;
+                                    }
+                                }
+                            } else {
+                                for a in alts {
+                                    if is_fixed_len(a) {
+                                        if *budget == 0 {
+                                            return None;
+                                        }
+                                        *budget -= 1;
+                                        if (allow_empty || !a.is_empty()) && match_fixed_prefix(a, rem) {
+                                            next[i + a.len()] = true;
+                                        }
+                                    } else {
+                                        let ends = nfa_prefix_ends(a, rem, budget)?;
+                                        if allow_empty && ends[0] {
+                                            next[i] = true;
+                                        }
+                                        for (k, &ok) in ends.iter().enumerate().skip(1) {
+                                            if ok {
+                                                next[i + k] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // '!' : matches any substring not matched by any alternative.
+                        let mut first_false = lo;
+                        for i in lo..=hi {
+                            if !cur[i] {
+                                continue;
+                            }
+                            while first_false <= n && next[first_false] {
+                                first_false += 1;
+                            }
+                            if first_false > n {
+                                break;
+                            }
+                            let rem = &s[i..];
+                            let mut any = vec![false; rem.len() + 1];
+                            if *budget < rem.len() + 1 {
+                                return None;
+                            }
+                            *budget -= rem.len() + 1;
+                            for a in alts {
+                                if is_fixed_len(a) {
+                                    if match_fixed_prefix(a, rem) {
+                                        any[a.len()] = true;
+                                    }
+                                } else {
+                                    let ends = nfa_prefix_ends(a, rem, budget)?;
+                                    for (k, &ok) in ends.iter().enumerate() {
+                                        if ok {
+                                            any[k] = true;
+                                        }
+                                    }
+                                }
+                            }
+                            for (k, &hit) in any.iter().enumerate() {
+                                if !hit {
+                                    next[i + k] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = next;
+                lo = n + 1;
+                hi = 0;
+                for (i, &ok) in cur.iter().enumerate() {
+                    if ok {
+                        if lo > n {
+                            lo = i;
+                        }
+                        hi = i;
+                    }
+                }
+            }
+            _ => {
+                let end = hi.min(n.saturating_sub(1));
+                let span = if lo <= end && n > 0 { end - lo + 1 } else { 0 };
+                if *budget < span.max(1) {
+                    return None;
+                }
+                *budget -= span.max(1);
+                let mut next = vec![false; n + 1];
+                let mut new_lo = n + 1;
+                let mut new_hi = 0;
+                if n > 0 && lo <= end {
+                    for i in lo..=end {
+                        if cur[i] && match_one_tok(tok, s[i]) {
+                            next[i + 1] = true;
+                            if new_lo > n {
+                                new_lo = i + 1;
+                            }
+                            new_hi = i + 1;
+                        }
+                    }
+                }
+                cur = next;
+                lo = new_lo;
+                hi = new_hi;
             }
         }
-        Some(Tok::Ext(kind, alts)) => {
-            let rem = &s[si..];
-            let any = |sub: &[char]| alts.iter().any(|a| match_tokens(a, sub));
-            match kind {
-                '@' => (0..=rem.len()).any(|k| any(&rem[..k]) && m_memo(t, s, ti + 1, si + k, memo)),
-                '?' => m_memo(t, s, ti + 1, si, memo) || (0..=rem.len()).any(|k| any(&rem[..k]) && m_memo(t, s, ti + 1, si + k, memo)),
-                '*' => m_memo(t, s, ti + 1, si, memo) || (1..=rem.len()).any(|k| any(&rem[..k]) && m_memo(t, s, ti, si + k, memo)),
-                '+' => (0..=rem.len()).any(|k| any(&rem[..k]) && (m_memo(t, s, ti + 1, si + k, memo) || (k > 0 && m_memo(t, s, ti, si + k, memo)))),
-                _ => (0..=rem.len()).any(|k| !any(&rem[..k]) && m_memo(t, s, ti + 1, si + k, memo)),
-            }
-        }
-        Some(tok) => si < s.len() && match_one_tok(tok, s[si]) && m_memo(t, s, ti + 1, si + 1, memo),
-    };
-    if !memo.is_empty() {
-        memo[idx] = if res { 2 } else { 1 };
     }
-    res
+    Some(cur)
 }
 
 fn match_tokens_with_flag(t: &[Tok], has_ext: bool, s: &[char]) -> bool {
     if !has_ext {
         return match_no_ext(t, s);
     }
-    let cells = (t.len() + 1).saturating_mul(s.len() + 1);
-    let mut memo = if cells <= MAX_MEMO_CELLS { vec![0u8; cells] } else { Vec::new() };
-    m_memo(t, s, 0, 0, &mut memo)
-}
-
-fn match_tokens(t: &[Tok], s: &[char]) -> bool {
-    let has_ext = t.iter().any(|tok| matches!(tok, Tok::Ext(_, _)));
-    match_tokens_with_flag(t, has_ext, s)
+    let mut budget = MAX_MATCH_WORK;
+    nfa_prefix_ends(t, s, &mut budget).map(|ends| ends[s.len()]).unwrap_or(false)
 }
 
 /// Zero-allocation iterative byte matcher for patterns with `*` and optionally `?`
@@ -427,6 +663,13 @@ pub fn replace(s: &str, pat: &str, rep: &str, mode: char) -> String {
             s.to_string()
         }
         _ => {
+            if n == 0 {
+                return if match_tokens_with_flag(&p.toks, p.has_ext, &[]) {
+                    rep.to_string()
+                } else {
+                    String::new()
+                };
+            }
             let first_ch = match p.toks.first() {
                 Some(Tok::Ch(c)) => Some(*c),
                 _ => None,
@@ -437,7 +680,8 @@ pub fn replace(s: &str, pat: &str, rep: &str, mode: char) -> String {
             while i < n {
                 let mut matched = None;
                 if !done && first_ch.map(|c| c == cs[i]).unwrap_or(true) {
-                    for j in (i + 1..=n).rev() {
+                    let lo = if first_ch.is_some() { i + 1 } else { i };
+                    for j in (lo..=n).rev() {
                         if match_tokens_with_flag(&p.toks, p.has_ext, &cs[i..j]) {
                             matched = Some(j);
                             break;
@@ -445,12 +689,21 @@ pub fn replace(s: &str, pat: &str, rep: &str, mode: char) -> String {
                     }
                 }
                 match matched {
-                    Some(j) => {
+                    Some(j) if j > i => {
                         out.push_str(rep);
                         i = j;
                         if mode != 'a' {
                             done = true;
                         }
+                    }
+                    Some(_) => {
+                        // Zero-length match: emit replacement and advance by 1 char to avoid infinite loop.
+                        out.push_str(rep);
+                        if mode != 'a' {
+                            done = true;
+                        }
+                        out.push(cs[i]);
+                        i += 1;
                     }
                     None => {
                         out.push(cs[i]);
@@ -551,8 +804,7 @@ fn walk(base: &str, comps: &[String], out: &mut Vec<String>, dotglob: bool, dept
     if !has_magic(comp) {
         let path = format!("{}{}", base, unescape(comp));
         if rest.is_empty() {
-            let check = if path.is_empty() { "." } else { &path };
-            if std::fs::symlink_metadata(check).is_ok() {
+            if !path.is_empty() && std::fs::symlink_metadata(&path).is_ok() {
                 out.push(path);
             }
         } else if comp.is_empty() || crate::sys::is_dir(&path) {
@@ -583,30 +835,60 @@ fn walk(base: &str, comps: &[String], out: &mut Vec<String>, dotglob: bool, dept
 
 /// Expand a pathname pattern. Returns an empty vector if nothing matches.
 pub fn glob(pat: &str, dotglob: bool) -> Vec<String> {
-    // split on unescaped '/'
+    // split on unescaped '/' outside extglob groups
+    let cs: Vec<char> = pat.chars().collect();
     let mut comps: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut it = pat.chars().peekable();
-    let mut depth = 0;
-    while let Some(c) = it.next() {
+    let mut depth = 0usize;
+    let mut prev_ext = false;
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
         match c {
             '\\' => {
                 cur.push(c);
-                if let Some(n) = it.next() {
-                    cur.push(n);
+                if i + 1 < cs.len() {
+                    i += 1;
+                    cur.push(cs[i]);
                 }
+                prev_ext = false;
+            }
+            '[' if depth > 0 => {
+                if let Some(end) = skip_bracket(&cs, i) {
+                    if !cs[i..=end].contains(&'/') {
+                        for &ch in &cs[i..=end] {
+                            cur.push(ch);
+                        }
+                        i = end + 1;
+                        prev_ext = false;
+                        continue;
+                    }
+                }
+                cur.push(c);
+                prev_ext = false;
             }
             '(' => {
-                depth += 1;
+                if prev_ext || depth > 0 {
+                    depth += 1;
+                }
                 cur.push(c);
+                prev_ext = false;
             }
             ')' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+                prev_ext = false;
+            }
+            '/' if depth == 0 => {
+                comps.push(std::mem::take(&mut cur));
+                prev_ext = false;
+            }
+            _ => {
+                prev_ext = matches!(c, '?' | '*' | '+' | '@' | '!');
                 cur.push(c);
             }
-            '/' if depth <= 0 => comps.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
         }
+        i += 1;
     }
     comps.push(cur);
     let mut out = Vec::new();

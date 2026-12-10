@@ -69,6 +69,7 @@ pub trait Env {
     }
     fn strict_arith(&self) -> bool { false }
     fn nounset(&self) -> bool { false }
+    fn is_map(&self, _name: &str) -> bool { false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +114,10 @@ impl ArithExpr {
     /// Returns true if evaluating this expression cannot mutate any variable.
     pub fn is_pure(&self) -> bool {
         match self {
-            ArithExpr::Lit(_) | ArithExpr::Var(_) | ArithExpr::ArrElem(_, _) => true,
+            ArithExpr::Lit(_) => true,
+            // Var can recursively evaluate arbitrary arithmetic stored in a string variable,
+            // and ArrElem can mutate variables inside its subscript expression.
+            ArithExpr::Var(_) | ArithExpr::ArrElem(_, _) => false,
             ArithExpr::Unary(_, e) => e.is_pure(),
             ArithExpr::Binary(_, l, r) => l.is_pure() && r.is_pure(),
             ArithExpr::Ternary(c, a, b) => c.is_pure() && a.is_pure() && b.is_pure(),
@@ -161,7 +165,43 @@ impl CompiledArith {
     }
 }
 
-type Lv<'a> = Option<(&'a str, Option<&'a str>)>;
+type Lv<'a> = Option<(&'a str, Option<String>)>;
+
+/// Returns true if `after_op` (slice immediately following `++` or `--`) starts with
+/// an identifier lvalue rather than a number, parenthesized expression, or function call.
+fn looks_like_prefix_incdec(after_op: &str) -> bool {
+    let bytes = after_op.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let Some(&first) = bytes.get(i) else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    bytes.get(i) != Some(&b'(')
+}
+
+/// Resolve an array subscript once so compound assignments and `++`/`--` do not
+/// evaluate side-effecting subscripts like `a[i++]` twice.
+fn resolve_idx(name: &str, idx: Option<&str>, env: &mut dyn Env, depth: u32) -> Result<Option<String>, String> {
+    match idx {
+        None => Ok(None),
+        Some(raw) => {
+            if env.is_map(name) {
+                Ok(Some(raw.to_string()))
+            } else {
+                Ok(Some(eval_depth(raw, env, depth + 1)?.as_i().to_string()))
+            }
+        }
+    }
+}
 
 struct Ev<'a, 'e> {
     s: &'a str,
@@ -217,6 +257,9 @@ fn parse_number(t: &str, strict_arith: bool) -> Option<Num> {
         None => (false, t.strip_prefix('+').unwrap_or(t)),
     };
     let v = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let n = match i64::from_str_radix(h, 16) {
             Ok(i) => i,
             Err(_) => u64::from_str_radix(h, 16).ok()? as i64,
@@ -233,6 +276,9 @@ fn parse_number(t: &str, strict_arith: bool) -> Option<Num> {
             return None;
         }
         let digits = &body[i + 1..];
+        if digits.is_empty() {
+            return None;
+        }
         let mut val: i64 = 0;
         for c in digits.bytes() {
             let d = match c {
@@ -435,9 +481,9 @@ impl<'a, 'e> Ev<'a, 'e> {
         }
     }
 
-    fn store(&mut self, lv: &(&'a str, Option<&'a str>), n: Num) -> Result<(), String> {
+    fn store(&mut self, lv: &(&'a str, Option<String>), n: Num) -> Result<(), String> {
         if self.noeval == 0 {
-            self.env.set_num(lv.0, lv.1, n)?;
+            self.env.set_num(lv.0, lv.1.as_deref(), n)?;
         }
         Ok(())
     }
@@ -469,7 +515,7 @@ impl<'a, 'e> Ev<'a, 'e> {
         let res = (|| {
             let (v, lv) = self.ternary()?;
             self.ws();
-            if let Some(lv) = lv {
+            if let Some(ref l) = lv {
                 if let Some((op, len)) = self.peek_assign_op() {
                     self.pos += len;
                     let (rhs, _) = self.assign()?;
@@ -480,7 +526,7 @@ impl<'a, 'e> Ev<'a, 'e> {
                     } else {
                         binop(op, v, rhs)?
                     };
-                    self.store(&lv, nv)?;
+                    self.store(l, nv)?;
                     return Ok((nv, None));
                 }
             }
@@ -503,7 +549,7 @@ impl<'a, 'e> Ev<'a, 'e> {
             if !t {
                 self.noeval += 1;
             }
-            let a = self.assign();
+            let a = self.comma();
             if !t {
                 self.noeval -= 1;
             }
@@ -575,7 +621,9 @@ impl<'a, 'e> Ev<'a, 'e> {
             if short {
                 self.noeval += 1;
             }
+            self.enter()?;
             let r = self.binary(if op == "**" { prec } else { prec + 1 });
+            self.leave();
             if short {
                 self.noeval -= 1;
             }
@@ -601,7 +649,9 @@ impl<'a, 'e> Ev<'a, 'e> {
         if matches!(b0, Some(b'+') | Some(b'-') | Some(b'!') | Some(b'~')) {
             self.enter()?;
             let res = (|| {
-                if self.starts("++") || self.starts("--") {
+                if (self.starts("++") || self.starts("--"))
+                    && looks_like_prefix_incdec(&self.s[self.pos + 2..])
+                {
                     let inc = b0 == Some(b'+');
                     self.pos += 2;
                     let (v, lv) = self.unary()?;
@@ -653,12 +703,12 @@ impl<'a, 'e> Ev<'a, 'e> {
     fn postfix(&mut self) -> Result<(Num, Lv<'a>), String> {
         let (v, lv) = self.primary()?;
         self.ws();
-        if let Some(l) = lv {
+        if let Some(ref l) = lv {
             if self.starts("++") || self.starts("--") {
                 let inc = self.peek_byte() == Some(b'+');
                 self.pos += 2;
                 let nv = binop(if inc { "+" } else { "-" }, v, Num::I(1))?;
-                self.store(&l, nv)?;
+                self.store(l, nv)?;
                 return Ok((v, None));
             }
         }
@@ -745,12 +795,16 @@ impl<'a, 'e> Ev<'a, 'e> {
                             }
                         }
                     }
-                    Ok((call(name, &args)?, None))
+                    if self.noeval > 0 {
+                        Ok((Num::I(0), None))
+                    } else {
+                        Ok((call(name, &args)?, None))
+                    }
                 })();
                 self.leave();
                 return res;
             }
-            let mut idx: Option<&'a str> = None;
+            let mut raw_idx: Option<&'a str> = None;
             if self.peek_byte() == Some(b'[') {
                 let mut depth = 0u32;
                 let st = self.pos + 1;
@@ -770,11 +824,16 @@ impl<'a, 'e> Ev<'a, 'e> {
                     }
                     j += 1;
                 }
-                idx = Some(&self.s[st..j]);
+                raw_idx = Some(&self.s[st..j]);
                 self.pos = j + 1;
             }
             self.ws();
             let plain_assign = self.peek_byte() == Some(b'=') && self.bytes().get(self.pos + 1) != Some(&b'=');
+            let idx: Option<String> = if self.noeval > 0 {
+                raw_idx.map(str::to_string)
+            } else {
+                resolve_idx(name, raw_idx, self.env, self.depth)?
+            };
             let v = if self.noeval > 0 || plain_assign {
                 Num::I(0)
             } else if idx.is_none() {
@@ -801,7 +860,7 @@ impl<'a, 'e> Ev<'a, 'e> {
                 };
                 eval_depth(&eval_str.unwrap(), self.env, self.depth + 1)?
             } else {
-                let eval_str: Option<String> = match self.env.get_fast(name, idx) {
+                let eval_str: Option<String> = match self.env.get_fast(name, idx.as_deref()) {
                     None => {
                         if self.nounset {
                             return Err(format!("{}: unbound variable", name));
@@ -1003,15 +1062,17 @@ pub fn eval_compiled(expr: &ArithExpr, env: &mut dyn Env) -> Result<Num, String>
                     return Ok(Num::I(if *pre { new } else { old }));
                 }
             }
-            let v = eval_var(name, idx.as_deref(), env)?;
+            let ridx = resolve_idx(name, idx.as_deref(), env, 0)?;
+            let v = eval_var(name, ridx.as_deref(), env)?;
             let nv = apply_binop(if *inc { BinOp::Add } else { BinOp::Sub }, v, Num::I(1))?;
-            env.set_num(name, idx.as_deref(), nv)?;
+            env.set_num(name, ridx.as_deref(), nv)?;
             Ok(if *pre { nv } else { v })
         }
         ArithExpr::Assign { name, idx, op, rhs, rhs_pure } => match op {
             None => {
+                let ridx = resolve_idx(name, idx.as_deref(), env, 0)?;
                 let rv = eval_compiled(rhs, env)?;
-                env.set_num(name, idx.as_deref(), rv)?;
+                env.set_num(name, ridx.as_deref(), rv)?;
                 Ok(rv)
             }
             Some(op) => {
@@ -1029,10 +1090,11 @@ pub fn eval_compiled(expr: &ArithExpr, env: &mut dyn Env) -> Result<Num, String>
                     env.set_num(name, None, nv)?;
                     return Ok(nv);
                 }
-                let lv = eval_var(name, idx.as_deref(), env)?;
+                let ridx = resolve_idx(name, idx.as_deref(), env, 0)?;
+                let lv = eval_var(name, ridx.as_deref(), env)?;
                 let rv = eval_compiled(rhs, env)?;
                 let nv = apply_binop(*op, lv, rv)?;
-                env.set_num(name, idx.as_deref(), nv)?;
+                env.set_num(name, ridx.as_deref(), nv)?;
                 Ok(nv)
             }
         },
@@ -1183,7 +1245,7 @@ impl<'a> Compiler<'a> {
         self.enter()?;
         let res = (|| {
             self.pos += 1;
-            let a = self.assign()?;
+            let a = self.comma()?;
             self.ws();
             if self.peek() != Some(b':') {
                 return None;
@@ -1238,7 +1300,10 @@ impl<'a> Compiler<'a> {
                 break;
             }
             self.pos += len;
-            let r = self.binary(if op == BinOp::Pow { prec } else { prec + 1 })?;
+            self.enter()?;
+            let r = self.binary(if op == BinOp::Pow { prec } else { prec + 1 });
+            self.leave();
+            let r = r?;
             l = ArithExpr::Binary(op, Box::new(l), Box::new(r));
         }
         Some(l)
@@ -1250,7 +1315,9 @@ impl<'a> Compiler<'a> {
         if matches!(b0, Some(b'+') | Some(b'-') | Some(b'!') | Some(b'~')) {
             self.enter()?;
             let res = (|| {
-                if self.starts("++") || self.starts("--") {
+                if (self.starts("++") || self.starts("--"))
+                    && looks_like_prefix_incdec(&self.s[self.pos + 2..])
+                {
                     let inc = b0 == Some(b'+');
                     self.pos += 2;
                     let inner = self.unary()?;
@@ -1452,10 +1519,18 @@ fn call(name: &str, args: &[Num]) -> Result<Num, String> {
                 return Err(format!("{}: expected at least 1 argument", name));
             }
             let mut best = args[0];
-            for a in &args[1..] {
-                let less = a.as_f() < best.as_f();
-                if less == (name == "min") && a.as_f() != best.as_f() {
-                    best = *a;
+            for &a in &args[1..] {
+                let cmp = match (a, best) {
+                    (Num::I(x), Num::I(y)) => Some(x.cmp(&y)),
+                    _ => a.as_f().partial_cmp(&best.as_f()),
+                };
+                let better = match cmp {
+                    Some(std::cmp::Ordering::Less) => name == "min",
+                    Some(std::cmp::Ordering::Greater) => name == "max",
+                    _ => false,
+                };
+                if better {
+                    best = a;
                 }
             }
             Ok(best)

@@ -52,7 +52,7 @@ echo $(( 5 > 3 )) $(( 5 & 3 )) $(( 5 | 3 )) $(( 5 ^ 3 )) $(( ~5 )) $(( 1 << 4 ))
 let "z = 3 * 4"; echo $z; (( z += 1 )); echo $z
 eval "echo eval-\$z"
 pushd / >/dev/null; pwd; popd >/dev/null
-cd /tmp && cd - >/dev/null; echo "st=$?"
+cd "${TMPDIR:-/tmp}" && cd - >/dev/null; echo "st=$?"
 echo "a  b" | tr -s ' ' | cut -d' ' -f2
 cat <<EOF | sed 's/^/> /'
 piped heredoc

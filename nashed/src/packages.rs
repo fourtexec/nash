@@ -173,8 +173,16 @@ pub fn classify_install_target(arg: &str) -> Result<InstallTarget, String> {
         return Err("empty install target".into());
     }
 
+    // If `@` appears before any `/` (and this isn't a `.nap` path), treat it as
+    // a `name@version` specifier rather than a local filesystem path so malformed
+    // versions like `bookmarks@../evil` are rejected cleanly.
+    let is_at_spec = arg
+        .split_once('@')
+        .map(|(before, _)| !before.contains('/') && !arg.ends_with(".nap"))
+        .unwrap_or(false);
+
     // Explicit filesystem path (contains '/').
-    if arg.contains('/') {
+    if !is_at_spec && arg.contains('/') {
         if arg.ends_with(".nap") {
             return Ok(InstallTarget::LocalPlugin(arg.to_string()));
         }
@@ -204,8 +212,7 @@ pub fn classify_install_target(arg: &str) -> Result<InstallTarget, String> {
         if rest == "dev" {
             return Ok(InstallTarget::Nash(Some("dev".into())));
         }
-        let stripped = rest.strip_prefix('v').unwrap_or(rest);
-        if release::dev_number(stripped).is_some() || release::parse_version(stripped).is_some() {
+        if release::dev_number(rest).is_some() || release::parse_version_strict(rest).is_some() {
             return Ok(InstallTarget::Nash(Some(rest.to_string())));
         }
         return Err(format!(
@@ -215,8 +222,7 @@ pub fn classify_install_target(arg: &str) -> Result<InstallTarget, String> {
     }
 
     // Exact `nash` version (`1.0.1`, `v1.0.1`, `dev7`).
-    let stripped = arg.strip_prefix('v').unwrap_or(arg);
-    if release::dev_number(stripped).is_some() || release::parse_version(stripped).is_some() {
+    if release::dev_number(arg).is_some() || release::parse_version_strict(arg).is_some() {
         return Ok(InstallTarget::Nash(Some(arg.to_string())));
     }
 
@@ -255,9 +261,12 @@ fn strip_yaml_comment(line: &str) -> &str {
             }
             continue;
         }
+        let at_scalar_start = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b':' | b'[' | b',' | b'-');
         match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
+            b'"' if at_scalar_start => in_double = true,
+            b'\'' if at_scalar_start => in_single = true,
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
                 return &line[..i];
             }
@@ -375,32 +384,39 @@ pub fn parse_package_manifest(text: &str, fallback_package: &str) -> Result<Pack
         }
 
         let indent = no_comment.bytes().take_while(|&b| b == b' ').count();
+        let seq_item = trimmed
+            .strip_prefix('-')
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+
         while let Some(&(top_indent, _)) = stack.last() {
-            if top_indent >= indent {
+            let should_pop = if seq_item.is_some() {
+                top_indent > indent
+            } else {
+                top_indent >= indent
+            };
+            if should_pop {
                 stack.pop();
             } else {
                 break;
             }
         }
 
-        if let Some(item_raw) = trimmed.strip_prefix('-') {
-            if item_raw.is_empty() || item_raw.starts_with(char::is_whitespace) {
-                let item = unquote_yaml_scalar(item_raw)
-                    .map_err(|e| format!("manifest.yaml:{}: {}", idx + 1, e))?;
-                if !item.is_empty() {
-                    let path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
-                    match path.as_slice() {
-                        ["versions", "others", "stable"] | ["versions", "stable"] => {
-                            stable_versions.push(item);
-                        }
-                        ["versions", "others", "dev"] | ["versions", "dev"] => {
-                            dev_versions.push(item);
-                        }
-                        _ => {}
+        if let Some(item_raw) = seq_item {
+            let item = unquote_yaml_scalar(item_raw)
+                .map_err(|e| format!("manifest.yaml:{}: {}", idx + 1, e))?;
+            if !item.is_empty() {
+                let path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
+                match path.as_slice() {
+                    ["versions", "others", "stable"] | ["versions", "stable"] => {
+                        stable_versions.push(item);
                     }
+                    ["versions", "others", "dev"] | ["versions", "dev"] => {
+                        dev_versions.push(item);
+                    }
+                    _ => {}
                 }
-                continue;
             }
+            continue;
         }
 
         let Some((key, val_raw)) = split_yaml_kv(trimmed) else {
@@ -416,26 +432,36 @@ pub fn parse_package_manifest(text: &str, fallback_package: &str) -> Result<Pack
         let mut path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
         path.push(key_lc.as_str());
 
-        // Handle inline YAML lists such as `stable: [1.0.0, 1.1.0]`.
-        if let Some(inner) = val_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let mut items = Vec::new();
-            for part in inner.split(',') {
-                let item = unquote_yaml_scalar(part)
-                    .map_err(|e| format!("manifest.yaml:{}: {}", idx + 1, e))?;
-                if !item.is_empty() {
-                    items.push(item);
+        let is_list_path = matches!(
+            path.as_slice(),
+            ["versions", "others", "stable"]
+                | ["versions", "stable"]
+                | ["versions", "others", "dev"]
+                | ["versions", "dev"]
+        );
+
+        // Handle inline YAML lists such as `stable: [1.0.0, 1.1.0]` only for list fields.
+        if is_list_path {
+            if let Some(inner) = val_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let mut items = Vec::new();
+                for part in inner.split(',') {
+                    let item = unquote_yaml_scalar(part)
+                        .map_err(|e| format!("manifest.yaml:{}: {}", idx + 1, e))?;
+                    if !item.is_empty() {
+                        items.push(item);
+                    }
                 }
+                match path.as_slice() {
+                    ["versions", "others", "stable"] | ["versions", "stable"] => {
+                        stable_versions.extend(items);
+                    }
+                    ["versions", "others", "dev"] | ["versions", "dev"] => {
+                        dev_versions.extend(items);
+                    }
+                    _ => {}
+                }
+                continue;
             }
-            match path.as_slice() {
-                ["versions", "others", "stable"] | ["versions", "stable"] => {
-                    stable_versions.extend(items);
-                }
-                ["versions", "others", "dev"] | ["versions", "dev"] => {
-                    dev_versions.extend(items);
-                }
-                _ => {}
-            }
-            continue;
         }
 
         let val = unquote_yaml_scalar(val_raw)
@@ -746,7 +772,8 @@ pub fn install_remote_package(
         return Err(cleanup(msg));
     }
 
-    let (_, nap_manifest): (_, PluginManifest) = match plugin::inspect_nap(Path::new(&tmp_path)) {
+    let (_, nap_manifest): (_, PluginManifest) =
+        match plugin::inspect_nap_with_fallback(Path::new(&tmp_path), &spec.name) {
         Ok(v) => v,
         Err(e) => {
             return Err(cleanup(format!(

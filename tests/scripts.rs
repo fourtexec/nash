@@ -117,7 +117,23 @@ fn optimization_correctness() {
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(stdout(&o), "6:1\n6abc\n");
 
-    let o = run("x=$((10 + 32)); export x; /usr/bin/env | grep '^x='; x=$((x + 1)); /usr/bin/env | grep '^x='; unset x; /usr/bin/env | grep '^x=' || echo gone");
+    let find_bin = |name: &str| -> String {
+        let path = std::env::var("PATH").unwrap_or_default();
+        for dir in path.split(':').filter(|d| !d.is_empty()) {
+            let p = std::path::Path::new(dir).join(name);
+            if p.is_file() {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+        name.to_string()
+    };
+    let env_bin = find_bin("env");
+    let pwd_bin = find_bin("pwd");
+    let true_bin = find_bin("true");
+    let false_bin = find_bin("false");
+    let echo_bin = find_bin("echo");
+
+    let o = run(&format!("x=$((10 + 32)); export x; \"{}\" | grep '^x='; x=$((x + 1)); \"{}\" | grep '^x='; unset x; \"{}\" | grep '^x=' || echo gone", env_bin, env_bin, env_bin));
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(stdout(&o), "x=42\nx=43\ngone\n");
 
@@ -167,23 +183,23 @@ fn optimization_correctness() {
     let o = run("$(false); a=$?; $(true); b=$?; echo \"$a:$b\"");
     assert_eq!(stdout(&o), "1:0\n");
 
-    let o = run("a=$(pwd); b=$(/bin/pwd); test -n \"$a\" && echo ok");
+    let o = run(&format!("a=$(pwd); b=$(\"{}\"); test -n \"$a\" && echo ok", pwd_bin));
     assert_eq!(stdout(&o), "ok\n");
 
     // 4. posix_spawn external execution edge cases
-    let o = run("/bin/true; echo $?; /bin/false; echo $?");
+    let o = run(&format!("\"{}\"; echo $?; \"{}\"; echo $?", true_bin, false_bin));
     assert_eq!(stdout(&o), "0\n1\n");
 
     let o = run("/nonexistent_nash_bin_12345 2>/dev/null; echo $?");
     assert_eq!(stdout(&o), "127\n");
 
-    let o = run("/tmp 2>/dev/null; echo $?");
+    let o = run(&format!("\"{}\" 2>/dev/null; echo $?", std::env::temp_dir().display()));
     assert_eq!(stdout(&o), "126\n");
 
-    let o = run("FOO=outer; r=$(FOO=inner /usr/bin/env | grep '^FOO='); echo \"$r:$FOO\"");
+    let o = run(&format!("FOO=outer; r=$(FOO=inner \"{}\" | grep '^FOO='); echo \"$r:$FOO\"", env_bin));
     assert_eq!(stdout(&o), "FOO=inner:outer\n");
 
-    let o = run("x=$(/bin/echo external_ok); echo \"$x\"");
+    let o = run(&format!("x=$(\"{}\" external_ok); echo \"$x\"", echo_bin));
     assert_eq!(stdout(&o), "external_ok\n");
 
     // 5. ENOEXEC script (executable file without #! shebang)
@@ -288,7 +304,7 @@ readonly ro=7
 echo "ro_err=$?"
 export EX=10
 for ((i=1; i<=5; i++)); do ((EX += i)); done
-/usr/bin/env | grep '^EX='
+env | grep '^EX='
 "#,
         // 8. Reused JIT-compiled loop across repeated function calls (JitSlot cache)
         r#"

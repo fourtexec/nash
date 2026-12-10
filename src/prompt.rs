@@ -212,6 +212,7 @@ pub fn measure_prompt(s: &str, cols: usize) -> PromptPos {
             }
             '\n' => {
                 row += 1;
+                col = 0;
                 pending_wrap = false;
             }
             '\t' => {
@@ -322,7 +323,8 @@ pub fn git_branch<'a>(sh: &'a mut Shell, cwd: &str) -> Option<&'a str> {
     let gd_env = var_str(sh, "GIT_DIR").filter(|s| !s.is_empty());
     let hit = match &sh.git_cache {
         Some(c) if c.cwd == cwd && c.git_dir_env.as_deref() == gd_env => {
-            c.git_dir.is_some()
+            c.pending
+                || c.git_dir.is_some()
                 || (c.git_dir_env.is_none() && !std::path::Path::new(&*c.dot_git).exists())
         }
         _ => false,
@@ -348,6 +350,7 @@ pub fn git_branch<'a>(sh: &'a mut Shell, cwd: &str) -> Option<&'a str> {
             git_dir: d,
             head_path,
             dot_git,
+            pending: false,
         });
     }
 
@@ -446,6 +449,7 @@ pub fn apply_git_snapshot(sh: &mut Shell, res: crate::async_rt::AsyncGitResult) 
         git_dir: res.git_dir,
         head_path: head_rc.clone(),
         dot_git,
+        pending: false,
     });
     sh.git_branch_cache = match (head_rc, res.branch.clone()) {
         (Some(hp), Some(b)) => Some(GitBranchCache {
@@ -493,10 +497,13 @@ fn is_local_fs(_path: &str) -> bool {
 /// so fast repos render immediately without redraw. Local filesystems resolve directly
 /// inside `PromptCache::render` with zero thread/pipe overhead.
 pub fn prefetch_git_async(sh: &mut Shell) {
+    // First apply any previously completed async lookup so a pending
+    // placeholder does not hide a finished result on the next prompt.
+    sh.harvest_async();
     let cwd = sh.cwd();
     let gd_env = var_str(sh, "GIT_DIR").filter(|s| !s.is_empty()).map(str::to_string);
     let hit = match &sh.git_cache {
-        Some(c) if c.cwd == cwd && c.git_dir_env == gd_env => {
+        Some(c) if c.cwd == cwd && c.git_dir_env == gd_env && !c.pending => {
             c.git_dir.is_some()
                 || (c.git_dir_env.is_none() && !std::path::Path::new(&*c.dot_git).exists())
         }
@@ -522,6 +529,7 @@ pub fn prefetch_git_async(sh: &mut Shell) {
             git_dir: None,
             head_path: None,
             dot_git,
+            pending: true,
         });
         sh.git_branch_cache = None;
     }
@@ -611,6 +619,8 @@ enum TimeKind {
 #[derive(Clone)]
 enum Seg {
     Lit(String),
+    Dollar,
+    Backslash,
     User,
     HostShort,
     HostFull,
@@ -689,12 +699,8 @@ impl PromptPlan {
                     segs.push(Seg::CwdBase);
                 }
                 '$' => {
-                    if is_root {
-                        lit.push('#');
-                    } else {
-                        lit.push_str("\\$");
-                        expand = true;
-                    }
+                    flush(&mut segs, &mut lit);
+                    segs.push(Seg::Dollar);
                 }
                 'n' => lit.push('\n'),
                 'r' => lit.push('\r'),
@@ -803,15 +809,20 @@ impl PromptPlan {
                         }
                     }
                     if let Some(ch) = char::from_u32(v) {
-                        lit.push(ch);
-                        if matches!(ch, '$' | '`' | '\\') {
-                            expand = true;
+                        if ch == '\\' {
+                            flush(&mut segs, &mut lit);
+                            segs.push(Seg::Backslash);
+                        } else {
+                            lit.push(ch);
+                            if matches!(ch, '$' | '`') {
+                                expand = true;
+                            }
                         }
                     }
                 }
                 '\\' => {
-                    lit.push_str("\\\\");
-                    expand = true;
+                    flush(&mut segs, &mut lit);
+                    segs.push(Seg::Backslash);
                 }
                 other => {
                     lit.push('\\');
@@ -952,6 +963,8 @@ fn render_plan(sh: &mut Shell, plan: &PromptPlan, out: &mut String, paths: &mut 
     for seg in &plan.segs {
         match seg {
             Seg::Lit(s) => out.push_str(s),
+            Seg::Dollar => push_protected(out, if plan.is_root { "#" } else { "$" }, plan.expand),
+            Seg::Backslash => push_protected(out, "\\", plan.expand),
             Seg::User => {
                 let u = sh.get("USER").unwrap_or_default();
                 push_protected(out, &u, plan.expand);

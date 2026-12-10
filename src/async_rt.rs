@@ -9,10 +9,10 @@
 use std::io::Write;
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Completed asynchronous Git repository + branch resolution.
 #[derive(Clone, Debug)]
@@ -28,10 +28,12 @@ pub struct AsyncGitResult {
 struct SharedState {
     wake_tx: RawFd,
     active_workers: AtomicUsize,
-    path_result: Mutex<Option<(String, Vec<String>)>>,
-    git_result: Mutex<Option<AsyncGitResult>>,
+    path_gen: AtomicU64,
+    git_gen: AtomicU64,
+    path_result: Mutex<Option<(u64, String, Vec<String>)>>,
+    git_result: Mutex<Option<(u64, AsyncGitResult)>>,
     history_queue: Mutex<Vec<(String, String)>>,
-    history_running: std::sync::atomic::AtomicBool,
+    history_running: AtomicBool,
 }
 
 impl SharedState {
@@ -43,6 +45,21 @@ impl SharedState {
                 let _ = libc::write(self.wake_tx, b.as_ptr() as *const libc::c_void, 1);
             }
         }
+    }
+}
+
+struct WorkerGuard(Arc<SharedState>);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.active_workers.fetch_sub(1, Ordering::Release);
+        self.0.notify();
+    }
+}
+
+struct HistoryRunningGuard(Arc<SharedState>);
+impl Drop for HistoryRunningGuard {
+    fn drop(&mut self) {
+        self.0.history_running.store(false, Ordering::Release);
     }
 }
 
@@ -87,6 +104,27 @@ impl AsyncRuntime {
         }
     }
 
+    /// Close inherited wakeup pipe FDs and clear runtime state in a forked child process.
+    pub fn reset_after_fork(&mut self) {
+        // Parent threads do not exist in the child; drop handles without joining.
+        self.workers.clear();
+        if let Some(s) = self.shared.take() {
+            if s.wake_tx >= 0 {
+                unsafe {
+                    libc::close(s.wake_tx);
+                }
+            }
+        }
+        if self.wake_rx >= 0 {
+            unsafe {
+                libc::close(self.wake_rx);
+            }
+            self.wake_rx = -1;
+        }
+        self.pending_path = None;
+        self.pending_git = None;
+    }
+
     fn ensure_init(&mut self) -> Arc<SharedState> {
         if let Some(ref s) = self.shared {
             return Arc::clone(s);
@@ -96,10 +134,12 @@ impl AsyncRuntime {
         let s = Arc::new(SharedState {
             wake_tx: tx,
             active_workers: AtomicUsize::new(0),
+            path_gen: AtomicU64::new(0),
+            git_gen: AtomicU64::new(0),
             path_result: Mutex::new(None),
             git_result: Mutex::new(None),
             history_queue: Mutex::new(Vec::new()),
-            history_running: std::sync::atomic::AtomicBool::new(false),
+            history_running: AtomicBool::new(false),
         });
         self.shared = Some(Arc::clone(&s));
         s
@@ -119,9 +159,13 @@ impl AsyncRuntime {
         let mut buf = [0u8; 64];
         loop {
             let n = unsafe { libc::read(self.wake_rx, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
-                break;
+            if n > 0 {
+                continue;
             }
+            if n < 0 && crate::sys::errno() == libc::EINTR {
+                continue;
+            }
+            break;
         }
     }
 
@@ -149,20 +193,18 @@ impl AsyncRuntime {
         let task2 = Arc::clone(&task);
         let s2 = Arc::clone(&shared);
         match thread::Builder::new().name("nash-async".into()).spawn(move || {
+            let _guard = WorkerGuard(Arc::clone(&s2));
             if let Some(func) = task2.lock().ok().and_then(|mut g| g.take()) {
-                func(Arc::clone(&s2));
+                func(s2);
             }
-            s2.active_workers.fetch_sub(1, Ordering::Release);
-            s2.notify();
         }) {
             Ok(h) => self.workers.push(h),
             Err(_) => {
                 // Thread spawn failed (e.g. RLIMIT_NPROC): run synchronously as safe fallback.
+                let _guard = WorkerGuard(Arc::clone(&shared));
                 if let Some(func) = task.lock().ok().and_then(|mut g| g.take()) {
-                    func(Arc::clone(&shared));
+                    func(shared);
                 }
-                shared.active_workers.fetch_sub(1, Ordering::Release);
-                shared.notify();
             }
         }
     }
@@ -174,26 +216,35 @@ impl AsyncRuntime {
         }
         self.pending_path = Some(path.clone());
         let shared = self.ensure_init();
+        let gen = shared.path_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.spawn_worker(shared, move |st| {
             let cmds = crate::shell::scan_path_commands(&path);
-            if let Ok(mut guard) = st.path_result.lock() {
-                *guard = Some((path, cmds));
+            if st.path_gen.load(Ordering::Acquire) == gen {
+                if let Ok(mut guard) = st.path_result.lock() {
+                    if st.path_gen.load(Ordering::Acquire) == gen {
+                        *guard = Some((gen, path, cmds));
+                    }
+                }
             }
         });
     }
 
     /// Non-blockingly harvest a completed `$PATH` scan if ready.
     pub fn take_path_result(&mut self) -> Option<(String, Vec<String>)> {
-        let res = self
-            .shared
-            .as_ref()
-            .and_then(|s| s.path_result.lock().ok())
-            .and_then(|mut g| g.take());
-        if res.is_some() {
+        let (res, cur_gen) = {
+            let s = self.shared.as_ref()?;
+            let res = s.path_result.lock().ok().and_then(|mut g| g.take())?;
+            (res, s.path_gen.load(Ordering::Acquire))
+        };
+        if res.0 == cur_gen {
             self.pending_path = None;
-            self.reap_finished();
         }
-        res
+        self.reap_finished();
+        if res.0 == cur_gen {
+            Some((res.1, res.2))
+        } else {
+            None
+        }
     }
 
     /// Asynchronously resolve Git repository and branch for `(cwd, git_dir_env)`.
@@ -203,10 +254,15 @@ impl AsyncRuntime {
         }
         self.pending_git = Some((cwd.clone(), git_dir_env.clone()));
         let shared = self.ensure_init();
+        let gen = shared.git_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.spawn_worker(shared, move |st| {
             let res = crate::prompt::resolve_git_snapshot(&cwd, git_dir_env.as_deref());
-            if let Ok(mut guard) = st.git_result.lock() {
-                *guard = Some(res);
+            if st.git_gen.load(Ordering::Acquire) == gen {
+                if let Ok(mut guard) = st.git_result.lock() {
+                    if st.git_gen.load(Ordering::Acquire) == gen {
+                        *guard = Some((gen, res));
+                    }
+                }
             }
         });
     }
@@ -220,31 +276,61 @@ impl AsyncRuntime {
         if self.pending_git.is_none() || self.wake_rx < 0 {
             return None;
         }
-        let ms = budget.as_millis().clamp(1, 50) as i32;
-        let mut pfd = libc::pollfd {
-            fd: self.wake_rx,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if crate::sys::poll(std::slice::from_mut(&mut pfd), ms) > 0 {
+        let deadline = Instant::now() + budget.min(Duration::from_millis(50));
+        let mut out = None;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, 50) as i32;
+            let mut pfd = libc::pollfd {
+                fd: self.wake_rx,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let r = crate::sys::poll(std::slice::from_mut(&mut pfd), rem_ms);
+            if r < 0 {
+                if crate::sys::errno() == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            if r == 0 {
+                break;
+            }
             self.drain_wake();
-            return self.take_git_result();
+            if let Some(res) = self.take_git_result() {
+                out = Some(res);
+                break;
+            }
         }
-        None
+        // Preserve wakeup notification if another async result (e.g. PATH scan) is ready.
+        if let Some(ref s) = self.shared {
+            let has_path = s.path_result.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+            if has_path {
+                s.notify();
+            }
+        }
+        out
     }
 
     /// Non-blockingly harvest a completed Git prompt resolution if ready.
     pub fn take_git_result(&mut self) -> Option<AsyncGitResult> {
-        let res = self
-            .shared
-            .as_ref()
-            .and_then(|s| s.git_result.lock().ok())
-            .and_then(|mut g| g.take());
-        if res.is_some() {
+        let (res, cur_gen) = {
+            let s = self.shared.as_ref()?;
+            let res = s.git_result.lock().ok().and_then(|mut g| g.take())?;
+            (res, s.git_gen.load(Ordering::Acquire))
+        };
+        if res.0 == cur_gen {
             self.pending_git = None;
-            self.reap_finished();
         }
-        res
+        self.reap_finished();
+        if res.0 == cur_gen {
+            Some(res.1)
+        } else {
+            None
+        }
     }
 
     /// Enqueue a history line for asynchronous background append to disk.
@@ -259,10 +345,10 @@ impl AsyncRuntime {
             .is_ok()
         {
             self.spawn_worker(shared, move |st| {
+                let _running_guard = HistoryRunningGuard(Arc::clone(&st));
                 loop {
                     let batch: Vec<(String, String)> = {
                         let Ok(mut q) = st.history_queue.lock() else {
-                            st.history_running.store(false, Ordering::Release);
                             break;
                         };
                         if q.is_empty() {
@@ -339,7 +425,11 @@ mod tests {
     #[test]
     fn async_path_scan_and_history_append_quiesce_cleanly() {
         let mut rt = AsyncRuntime::new();
-        rt.request_path_scan("/bin:/usr/bin".to_string());
+        let scan_path = std::env::var("PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "/bin:/usr/bin".to_string());
+        rt.request_path_scan(scan_path.clone());
 
         let tmp = std::env::temp_dir().join(format!("nash_async_hist_{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
@@ -350,7 +440,7 @@ mod tests {
         assert!(!rt.has_active_workers());
 
         let (p, cmds) = rt.take_path_result().expect("path result ready");
-        assert_eq!(p, "/bin:/usr/bin");
+        assert_eq!(p, scan_path);
         assert!(!cmds.is_empty());
 
         let saved = std::fs::read_to_string(&tmp).unwrap();

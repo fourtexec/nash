@@ -141,11 +141,19 @@ enum IrStmt {
     Continue(usize),
 }
 
+const BUILTIN_COLON: u8 = 1 << 0;
+const BUILTIN_TRUE: u8 = 1 << 1;
+const BUILTIN_FALSE: u8 = 1 << 2;
+const BUILTIN_BREAK: u8 = 1 << 3;
+const BUILTIN_CONTINUE: u8 = 1 << 4;
+
 struct Lowerer {
     vars: Vec<VarInfo>,
     var_map: HashMap<String, usize>,
     definitely_written: Vec<bool>,
     loop_depth: usize,
+    in_while_cond: bool,
+    builtins_mask: u8,
 }
 
 impl Lowerer {
@@ -155,6 +163,8 @@ impl Lowerer {
             var_map: HashMap::new(),
             definitely_written: Vec::new(),
             loop_depth: 0,
+            in_while_cond: false,
+            builtins_mask: 0,
         }
     }
 
@@ -308,9 +318,22 @@ impl Lowerer {
         }
         let first = sc.words.first().and_then(word_literal_str)?;
         match first {
-            ":" | "true" if sc.words.len() == 1 => Some(IrStmt::SetStatus(0)),
-            "false" if sc.words.len() == 1 => Some(IrStmt::SetStatus(1)),
+            ":" if sc.words.len() == 1 => {
+                self.builtins_mask |= BUILTIN_COLON;
+                Some(IrStmt::SetStatus(0))
+            }
+            "true" if sc.words.len() == 1 => {
+                self.builtins_mask |= BUILTIN_TRUE;
+                Some(IrStmt::SetStatus(0))
+            }
+            "false" if sc.words.len() == 1 => {
+                self.builtins_mask |= BUILTIN_FALSE;
+                Some(IrStmt::SetStatus(1))
+            }
             "break" | "continue" => {
+                if self.in_while_cond {
+                    return None;
+                }
                 if sc.words.len() > 2 {
                     return None;
                 }
@@ -329,8 +352,10 @@ impl Lowerer {
                     return None;
                 }
                 if first == "break" {
+                    self.builtins_mask |= BUILTIN_BREAK;
                     Some(IrStmt::Break(n))
                 } else {
+                    self.builtins_mask |= BUILTIN_CONTINUE;
                     Some(IrStmt::Continue(n))
                 }
             }
@@ -394,6 +419,10 @@ impl Lowerer {
                 let saved = self.definitely_written.clone();
                 self.loop_depth += 1;
                 let body_ir = self.lower_cmd(body);
+                // Restore pre-body snapshot before lowering step because `continue` can skip body writes.
+                self.definitely_written.truncate(saved.len());
+                self.definitely_written.copy_from_slice(&saved);
+                self.definitely_written.resize(self.vars.len(), false);
                 let step_ir = if step.is_empty() { Some(None) } else { self.lower_arith(step).map(Some) };
                 self.loop_depth -= 1;
                 self.definitely_written.truncate(saved.len());
@@ -409,7 +438,10 @@ impl Lowerer {
             Cmd::While { cond, body, until, .. } => {
                 let saved = self.definitely_written.clone();
                 self.loop_depth += 1;
+                let prev_in_cond = self.in_while_cond;
+                self.in_while_cond = true;
                 let cond_ir = self.lower_cmd(cond);
+                self.in_while_cond = prev_in_cond;
                 let body_ir = self.lower_cmd(body);
                 self.loop_depth -= 1;
                 self.definitely_written.truncate(saved.len());
@@ -1260,11 +1292,15 @@ mod x86_64_jit {
                     }
                 }
                 IrStmt::Break(n) => {
+                    // xor r14d, r14d (POSIX: break exits with status 0)
+                    self.emit_slice(&[0x45, 0x31, 0xF6]);
                     let target_idx = self.loops.len() - *n;
                     let p = self.emit_jmp_placeholder();
                     self.loops[target_idx].break_patches.push(p);
                 }
                 IrStmt::Continue(n) => {
+                    // xor r14d, r14d (POSIX: continue exits with status 0)
+                    self.emit_slice(&[0x45, 0x31, 0xF6]);
                     let target_idx = self.loops.len() - *n;
                     let p = self.emit_jmp_placeholder();
                     self.loops[target_idx].cont_patches.push(p);
@@ -1639,24 +1675,57 @@ mod bytecode_vm {
                         let mut c_st = 0;
                         match Self::run_stmt(cond, slots, pending, dirty, &mut c_st, ticks) {
                             ExecCtrl::Next => {}
-                            other => return other,
+                            ExecCtrl::Break(1) => {
+                                *status = 0;
+                                break;
+                            }
+                            ExecCtrl::Break(n) => {
+                                *status = 0;
+                                return ExecCtrl::Break(n - 1);
+                            }
+                            ExecCtrl::Continue(1) => {
+                                *status = 0;
+                                continue;
+                            }
+                            ExecCtrl::Continue(n) => {
+                                *status = 0;
+                                return ExecCtrl::Continue(n - 1);
+                            }
+                            ExecCtrl::Err(code) => return ExecCtrl::Err(code),
                         }
                         if (c_st == 0) == *until {
                             break;
                         }
                         match Self::run_stmt(body, slots, pending, dirty, status, ticks) {
                             ExecCtrl::Next => {}
-                            ExecCtrl::Break(1) => break,
-                            ExecCtrl::Break(n) => return ExecCtrl::Break(n - 1),
-                            ExecCtrl::Continue(1) => {}
-                            ExecCtrl::Continue(n) => return ExecCtrl::Continue(n - 1),
+                            ExecCtrl::Break(1) => {
+                                *status = 0;
+                                break;
+                            }
+                            ExecCtrl::Break(n) => {
+                                *status = 0;
+                                return ExecCtrl::Break(n - 1);
+                            }
+                            ExecCtrl::Continue(1) => {
+                                *status = 0;
+                            }
+                            ExecCtrl::Continue(n) => {
+                                *status = 0;
+                                return ExecCtrl::Continue(n - 1);
+                            }
                             ExecCtrl::Err(code) => return ExecCtrl::Err(code),
                         }
                     }
                     ExecCtrl::Next
                 }
-                IrStmt::Break(n) => ExecCtrl::Break(*n),
-                IrStmt::Continue(n) => ExecCtrl::Continue(*n),
+                IrStmt::Break(n) => {
+                    *status = 0;
+                    ExecCtrl::Break(*n)
+                }
+                IrStmt::Continue(n) => {
+                    *status = 0;
+                    ExecCtrl::Continue(*n)
+                }
             }
         }
     }
@@ -1671,6 +1740,7 @@ enum Backend {
 
 pub struct CompiledLoop {
     vars: Vec<VarInfo>,
+    builtins_mask: u8,
     backend: Backend,
 }
 
@@ -1684,8 +1754,13 @@ impl CompiledLoop {
         let mut low = Lowerer::new();
         let init_ir = if init.is_empty() { None } else { Some(low.lower_arith(init)?) };
         let cond_ir = if cond.is_empty() { None } else { Some(low.lower_arith(cond)?) };
+        let saved = low.definitely_written.clone();
         low.loop_depth = 1;
         let body_ir = low.lower_cmd(body)?;
+        // Restore pre-body snapshot before lowering step because `continue` can skip body writes.
+        low.definitely_written.truncate(saved.len());
+        low.definitely_written.copy_from_slice(&saved);
+        low.definitely_written.resize(low.vars.len(), false);
         let step_ir = if step.is_empty() { None } else { Some(low.lower_arith(step)?) };
         low.loop_depth = 0;
 
@@ -1695,13 +1770,15 @@ impl CompiledLoop {
             step: step_ir,
             body: Box::new(body_ir),
         };
-        Self::build(low.vars, root)
+        Self::build(low.vars, low.builtins_mask, root)
     }
 
     pub fn compile_while(cond: &Cmd, body: &Cmd, until: bool) -> Option<Self> {
         let mut low = Lowerer::new();
         low.loop_depth = 1;
+        low.in_while_cond = true;
         let cond_ir = low.lower_cmd(cond)?;
+        low.in_while_cond = false;
         let body_ir = low.lower_cmd(body)?;
         low.loop_depth = 0;
 
@@ -1710,15 +1787,16 @@ impl CompiledLoop {
             body: Box::new(body_ir),
             until,
         };
-        Self::build(low.vars, root)
+        Self::build(low.vars, low.builtins_mask, root)
     }
 
-    fn build(vars: Vec<VarInfo>, root: IrStmt) -> Option<Self> {
+    fn build(vars: Vec<VarInfo>, builtins_mask: u8, root: IrStmt) -> Option<Self> {
         #[cfg(all(unix, target_arch = "x86_64"))]
         {
             let native = x86_64_jit::compile_native(&root)?;
             Some(Self {
                 vars,
+                builtins_mask,
                 backend: Backend::Native(native),
             })
         }
@@ -1726,6 +1804,7 @@ impl CompiledLoop {
         {
             Some(Self {
                 vars,
+                builtins_mask,
                 backend: Backend::Vm(bytecode_vm::BytecodeProgram::compile(root)),
             })
         }
@@ -1780,6 +1859,18 @@ pub fn try_run_compiled(sh: &mut Shell, compiled: &CompiledLoop) -> Option<Resul
         return None;
     }
 
+    let mask = compiled.builtins_mask;
+    if mask != 0 {
+        if (mask & BUILTIN_COLON != 0 && sh.funcs.contains_key(":"))
+            || (mask & BUILTIN_TRUE != 0 && sh.funcs.contains_key("true"))
+            || (mask & BUILTIN_FALSE != 0 && sh.funcs.contains_key("false"))
+            || (mask & BUILTIN_BREAK != 0 && sh.funcs.contains_key("break"))
+            || (mask & BUILTIN_CONTINUE != 0 && sh.funcs.contains_key("continue"))
+        {
+            return None;
+        }
+    }
+
     let n = compiled.vars.len();
     let mut slots = [0i64; MAX_JIT_VARS];
 
@@ -1812,8 +1903,15 @@ pub fn try_run_compiled(sh: &mut Shell, compiled: &CompiledLoop) -> Option<Resul
         }
     }
 
+    static NEVER_PENDING: AtomicBool = AtomicBool::new(false);
+    let pending_flag: &AtomicBool = if sh.interactive && !sh.is_child {
+        &sys::PENDING[libc::SIGINT as usize]
+    } else {
+        &NEVER_PENDING
+    };
+
     let mut dirty = 0u64;
-    let rc = compiled.exec_slots(&mut slots[..n], &sys::ANY_PENDING, &mut dirty);
+    let rc = compiled.exec_slots(&mut slots[..n], pending_flag, &mut dirty);
 
     for (i, v) in compiled.vars.iter().enumerate() {
         if v.written && (dirty & (1u64 << i)) != 0 {

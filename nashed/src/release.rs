@@ -110,7 +110,11 @@ impl JsonParser<'_> {
         None
     }
     fn hex4(&mut self) -> Option<u32> {
-        let h = std::str::from_utf8(self.s.get(self.i..self.i + 4)?).ok()?;
+        let bytes = self.s.get(self.i..self.i + 4)?;
+        if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let h = std::str::from_utf8(bytes).ok()?;
         self.i += 4;
         u32::from_str_radix(h, 16).ok()
     }
@@ -139,7 +143,10 @@ impl JsonParser<'_> {
                             if (0xD800..0xDC00).contains(&cp) && self.s[self.i..].starts_with(b"\\u") {
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + lo.checked_sub(0xDC00)?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return None;
+                                }
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                             }
                             char::from_u32(cp)?
                         }
@@ -270,6 +277,20 @@ pub fn build_of(release: &Json, asset: &str) -> Option<Build> {
     })
 }
 
+/// Trailing-zero-padded comparison of numeric version parts (`1.0` == `1.0.0`).
+pub fn cmp_version_parts(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        match x.cmp(&y) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// Releases with a binary for `asset`: stable first, newest first by version number.
 pub fn builds(listing: &Json, asset: &str) -> Vec<Build> {
     let mut found: Vec<Build> = match listing {
@@ -277,8 +298,17 @@ pub fn builds(listing: &Json, asset: &str) -> Vec<Build> {
         _ => Vec::new(),
     };
     found.sort_by(|a, b| {
-        let key = |x: &Build| (x.channel == "stable", parse_version(&x.version), dev_number(&x.version));
-        key(b).cmp(&key(a))
+        let a_stable = a.channel == "stable";
+        let b_stable = b.channel == "stable";
+        b_stable
+            .cmp(&a_stable)
+            .then_with(|| match (parse_version(&b.version), parse_version(&a.version)) {
+                (Some(bv), Some(av)) => cmp_version_parts(&bv, &av),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| dev_number(&b.version).cmp(&dev_number(&a.version)))
     });
     found
 }
@@ -296,7 +326,11 @@ pub fn checksum_in(sums: &str, asset: &str) -> Option<String> {
 
 /// `dev12` -> `Some(12)`.
 pub fn dev_number(s: &str) -> Option<u64> {
-    s.strip_prefix("dev")?.parse().ok()
+    let rest = s.strip_prefix("dev")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 /// Is `current` at least as new as `target` within the same channel?
@@ -306,21 +340,33 @@ pub fn not_older(current: &str, target: &str) -> bool {
     }
     match (dev_number(current), dev_number(target)) {
         (Some(c), Some(t)) => c >= t,
-        (None, None) => {
-            matches!((parse_version(current), parse_version(target)), (Some(c), Some(t)) if c >= t)
-        }
+        (None, None) => matches!(
+            (parse_version(current), parse_version(target)),
+            (Some(c), Some(t)) if cmp_version_parts(&c, &t) != std::cmp::Ordering::Less
+        ),
         _ => false,
     }
 }
 
-/// Parse `v1.2.3` / `1.2.3` into comparable numeric components.
-pub fn parse_version(s: &str) -> Option<Vec<u64>> {
-    let s = s.trim();
+/// Strictly parse `v1.2.3` / `1.2.3` (no whitespace, at most one leading `v`, ASCII digits only).
+pub fn parse_version_strict(s: &str) -> Option<Vec<u64>> {
     let s = s.strip_prefix('v').unwrap_or(s);
     if s.is_empty() {
         return None;
     }
-    s.split('.').map(|p| p.parse::<u64>().ok()).collect()
+    s.split('.')
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse::<u64>().ok()
+        })
+        .collect()
+}
+
+/// Parse `v1.2.3` / `1.2.3` into comparable numeric components.
+pub fn parse_version(s: &str) -> Option<Vec<u64>> {
+    parse_version_strict(s.trim())
 }
 
 pub struct Fetcher {
@@ -356,7 +402,15 @@ impl Fetcher {
             ]);
         } else {
             c = Command::new("wget");
-            c.args(["-q", "-O", dest, "--", url]);
+            c.args([
+                "-nv",
+                "--https-only",
+                "--secure-protocol=TLSv1_2",
+                "-O",
+                dest,
+                "--",
+                url,
+            ]);
         }
         c
     }
@@ -439,20 +493,20 @@ impl Fetcher {
                 .recent(base_url, asset)
                 .map(|all| all.into_iter().find(|b| b.channel == "dev"))
                 .map_err(ResolveError::Network),
-            (None, Some(name)) => {
-                let name = name.strip_prefix('v').unwrap_or(name);
-                if dev_number(name).is_none() && parse_version(name).is_none() {
-                    return Err(ResolveError::BadVersion(name.to_string()));
-                }
-                let tag = if dev_number(name).is_some() {
-                    name.to_string()
+            (None, Some(raw_name)) => {
+                let tag = if dev_number(raw_name).is_some() {
+                    raw_name.to_string()
+                } else if parse_version_strict(raw_name).is_some() {
+                    let bare = raw_name.strip_prefix('v').unwrap_or(raw_name);
+                    format!("v{}", bare)
                 } else {
-                    format!("v{}", name)
+                    return Err(ResolveError::BadVersion(raw_name.to_string()));
                 };
-                Ok(self
-                    .json(base_url, &format!("releases/tags/{}", tag))
-                    .ok()
-                    .and_then(|r| build_of(&r, asset)))
+                match self.json(base_url, &format!("releases/tags/{}", tag)) {
+                    Ok(r) => Ok(build_of(&r, asset)),
+                    Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
+                    Err(e) => Err(ResolveError::Network(e)),
+                }
             }
             (None, None) => Ok(None),
         }
@@ -661,18 +715,48 @@ pub fn identify(h: &[u8]) -> Result<(&'static str, String), String> {
         };
         return Ok(("linux", arch));
     }
-    if h.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || h.starts_with(&[0xce, 0xfa, 0xed, 0xfe]) {
-        if h.len() < 8 {
-            return Err("is a truncated Mach-O file".to_string());
-        }
-        let arch = match u32::from_le_bytes([h[4], h[5], h[6], h[7]]) {
+    let macho_cpu = |cpu: u32| -> String {
+        match cpu {
             0x0100_0007 => "x86_64".to_string(),
             0x0100_000c => "aarch64".to_string(),
             7 => "x86".to_string(),
             12 => "arm".to_string(),
             c => format!("unknown (Mach-O cpu {:#x})", c),
-        };
+        }
+    };
+    if h.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) || h.starts_with(&[0xce, 0xfa, 0xed, 0xfe]) {
+        if h.len() < 8 {
+            return Err("is a truncated Mach-O file".to_string());
+        }
+        let arch = macho_cpu(u32::from_le_bytes([h[4], h[5], h[6], h[7]]));
         return Ok(("macos", arch));
+    }
+    if h.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) || h.starts_with(&[0xca, 0xfe, 0xba, 0xbf]) {
+        let entry_size = if h[3] == 0xbf { 32usize } else { 20usize };
+        if h.len() < 8 {
+            return Err("is a truncated Mach-O file".to_string());
+        }
+        let nfat = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+        if (1..=32).contains(&nfat) {
+            let mut first_arch: Option<String> = None;
+            let my_arch = std::env::consts::ARCH;
+            for i in 0..nfat {
+                let off = 8 + i * entry_size;
+                if off + 4 > h.len() {
+                    break;
+                }
+                let arch = macho_cpu(u32::from_be_bytes([h[off], h[off + 1], h[off + 2], h[off + 3]]));
+                if arch == my_arch {
+                    return Ok(("macos", arch));
+                }
+                if first_arch.is_none() {
+                    first_arch = Some(arch);
+                }
+            }
+            if let Some(arch) = first_arch {
+                return Ok(("macos", arch));
+            }
+        }
     }
     Err("is not an executable binary".to_string())
 }
